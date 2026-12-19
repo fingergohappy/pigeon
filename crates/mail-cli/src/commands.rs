@@ -1,0 +1,113 @@
+//! CLI 子命令定义与输出渲染。
+
+use std::io::{self, Write};
+use std::path::PathBuf;
+
+use clap::Subcommand;
+use mail_core::AccountId;
+use mail_protocol::{EventEnvelope, Request, Response};
+
+use crate::client::DaemonClient;
+use crate::error::CliError;
+
+/// 面向 Daemon 的薄客户端子命令。
+#[derive(Debug, Subcommand)]
+pub enum ClientCommand {
+    /// 探测 Daemon 是否存活。
+    Ping,
+    /// 查看 Daemon 与账号运行状态。
+    Status,
+    /// 请求 Daemon 优雅退出。
+    Shutdown,
+    /// 订阅 Daemon 实时事件流。
+    Watch {
+        /// 仅监听指定账号的事件（省略时监听全部）。
+        #[arg(long)]
+        account: Option<String>,
+    },
+}
+
+/// 执行客户端子命令并将结果输出至 `stdout`。
+pub async fn execute(socket_path: PathBuf, json: bool, cmd: ClientCommand) -> Result<(), CliError> {
+    let client = DaemonClient::new(socket_path);
+    match cmd {
+        ClientCommand::Ping => {
+            let resp = client.request(Request::Ping).await?;
+            print_response(&resp, json)
+        }
+        ClientCommand::Status => {
+            let resp = client.request(Request::Status).await?;
+            print_response(&resp, json)
+        }
+        ClientCommand::Shutdown => {
+            let resp = client.request(Request::Shutdown).await?;
+            print_response(&resp, json)
+        }
+        ClientCommand::Watch { account } => {
+            let filter = match account {
+                Some(raw) => Some(AccountId::new(raw)?),
+                None => None,
+            };
+            client
+                .watch(filter, |event_env| print_event(event_env, json))
+                .await
+        }
+    }
+}
+
+fn print_response(resp: &Response, json: bool) -> Result<(), CliError> {
+    let mut stdout = io::stdout().lock();
+    if json {
+        let encoded = serde_json::to_string(resp).map_err(mail_protocol::CodecError::from)?;
+        writeln!(stdout, "{encoded}")?;
+        stdout.flush()?;
+        return Ok(());
+    }
+
+    match resp {
+        Response::Pong {
+            pid,
+            protocol_version,
+        } => {
+            writeln!(stdout, "pong (pid={pid}, protocol=v{protocol_version})")?;
+        }
+        Response::Status(status) => {
+            writeln!(
+                stdout,
+                "pid={} uptime={}s socket={} accounts={}",
+                status.pid,
+                status.uptime_secs,
+                status.socket_path,
+                status.accounts.len()
+            )?;
+            for acc in &status.accounts {
+                writeln!(stdout, "  - {}: {:?}", acc.account, acc.state)?;
+            }
+        }
+        Response::ShutdownAck => {
+            writeln!(stdout, "shutdown acknowledged")?;
+        }
+        other => {
+            let encoded = serde_json::to_string(other).map_err(mail_protocol::CodecError::from)?;
+            writeln!(stdout, "{encoded}")?;
+        }
+    }
+    stdout.flush()?;
+    Ok(())
+}
+
+fn print_event(event_env: &EventEnvelope, json: bool) -> Result<(), CliError> {
+    let mut stdout = io::stdout().lock();
+    if json {
+        let encoded = serde_json::to_string(event_env).map_err(mail_protocol::CodecError::from)?;
+        writeln!(stdout, "{encoded}")?;
+    } else {
+        writeln!(
+            stdout,
+            "[{}] {} {:?}",
+            event_env.seq, event_env.timestamp, event_env.event
+        )?;
+    }
+    stdout.flush()?;
+    Ok(())
+}

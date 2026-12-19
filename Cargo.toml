@@ -3,6 +3,9 @@ resolver = "3"
 members = [
     "crates/mail-core",
     "crates/mail-protocol",
+    "crates/mail-daemon",
+    "crates/mail-cli",
+    "crates/pigeon",
 ]
 
 [workspace.package]
@@ -11,12 +14,19 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+clap = { version = "4", features = ["derive", "env"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 time = { version = "0.3", features = ["serde", "formatting", "parsing"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "signal", "time", "macros"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 mail-core = { path = "crates/mail-core" }
 mail-protocol = { path = "crates/mail-protocol" }
+mail-daemon = { path = "crates/mail-daemon" }
+mail-cli = { path = "crates/mail-cli" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
