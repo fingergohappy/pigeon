@@ -1,6 +1,6 @@
 # Pigeon
 
-面向 AI Agent 与终端极客的**纯原生 Rust 常驻邮件引擎 + 极薄 CLI**。
+面向 AI Agent 与终端极客的**纯原生 Rust 常驻邮件引擎 + 极薄 CLI**，同时也是老大边做边学 Rust 的**实战教材项目**。
 
 ## 项目定位
 
@@ -8,6 +8,7 @@
 
 **核心原则：**
 - **纯编译型原生二进制**：零 JS / Python / OpenSSL 依赖（纯 `rustls` + 内嵌 SQLite FTS5）。
+- **Linux 优先、兼顾 macOS**：面向无头 Linux 服务器 / SSH / `systemd` 常驻部署优化，Unix Socket 优先使用 `$XDG_RUNTIME_DIR/pigeon/pigeon.sock`，同时支持 macOS 本地开发与调试。
 - **不要 MCP**：纯终端 CLI（结构化 JSON 输出 + 语义化退出码）+ 流式事件订阅（`watch --json`）。
 - **常驻内存 + 本地缓存**：长连接保活、本地毫秒级检索、实时推送。
 - **零妥协现代 Rust 架构**：所有权清晰、无 `Arc<Mutex<>>` 锁竞争、编译期共享协议契约。
@@ -62,17 +63,17 @@
 
 ### Workspace Crate 分层
 
-| Crate | 职责 | 关键依赖与技术点 |
-| :--- | :--- | :--- |
-| `crates/mail-core` | 纯领域模型、强类型 Newtype（`AccountId` / `MessageUid` / `FolderPath`）、`thiserror` 错误体系、`MailBackend` 抽象 | `thiserror`, `serde`, `time` |
-| `crates/mail-protocol` | CLI ↔ Daemon 编译期共享的强类型 IPC 协议（`Request` / `Response` / `Event`） | Unix Domain Socket (`0600`), Framing JSON / NDJSON |
-| `crates/mail-store` | 本地缓存与持久化：SQLite (WAL + FTS5 全文检索)、Schema 迁移、同步游标（`UIDVALIDITY`/`UIDNEXT`/`MODSEQ`）、Outbox 状态机 | `rusqlite` (`bundled` + `fts5`) |
-| `crates/mail-imap` | 全异步 IMAP 客户端、`IMAP IDLE`、`CONDSTORE`、RFC 6154 `SPECIAL-USE`、原位 `\Draft` 写入 | `async-imap`, `rustls`, `mail-parser` |
-| `crates/mail-smtp` | 全异步 SMTP 传输、完整 MIME / 附件 / 线程头构造 | `lettre`, `rustls` |
-| `crates/mail-jmap` | JMAP (RFC 8620/8621) 原生异步实现（后续扩展） | `reqwest` (`rustls`) / SSE EventSource |
-| `crates/mail-daemon` | 常驻引擎（library）：`AccountActor` 调度、Outbox Worker、`broadcast` Event Bus、Keychain 凭证隔离、OAuth2 续期 | `tokio`, `tokio-util` (`CancellationToken`), `tracing` |
-| `crates/mail-cli` | 极薄 CLI 客户端（library，支持 JSON 输出与 `watch --json` 流式事件订阅） | `clap` (derive), `serde_json` |
-| `crates/pigeon` | 单二进制入口：串联 `pigeon daemon` 与 `pigeon <cmd>`，保持 CLI 与 Daemon 编译期隔离 | `mail-cli`, `mail-daemon` |
+| Crate | 状态 | 职责 | 关键依赖与技术点 |
+| :--- | :---: | :--- | :--- |
+| `crates/mail-core` | ✅ M0 | 纯领域模型、强类型 Newtype（`AccountId` / `MessageUid` / `FolderPath`）、`thiserror` 错误体系、`MailBackend` & `SecretStore` 抽象 | `thiserror`, `serde`, `time` |
+| `crates/mail-protocol` | ✅ M0 | CLI ↔ Daemon 编译期共享的强类型 IPC 协议（`Request` / `Response` / `Event`） | Unix Domain Socket (`0600`), NDJSON Framing |
+| `crates/mail-daemon` | ✅ M1 | 常驻引擎（library）：IPC 服务端、`broadcast` EventBus；后续接入 `AccountActor`、Outbox Worker、跨平台 `SecretStore` | `tokio`, `tokio-util` (`CancellationToken`), `tracing` |
+| `crates/mail-cli` | ✅ M1 | 极薄 CLI 客户端（library，编译期零依赖 `mail-daemon`，支持 JSON 输出与 `watch --json`） | `clap` (derive), `serde_json` |
+| `crates/pigeon` | ✅ M1 | 单二进制入口：串联 `pigeon daemon` 与 `pigeon <cmd>`，保持 CLI 与 Daemon 编译期隔离 | `mail-cli`, `mail-daemon` |
+| `crates/mail-store` | ⬜ M2 | 本地缓存与持久化：SQLite (WAL + FTS5 全文检索)、Schema 迁移、同步游标（`UIDVALIDITY`/`UIDNEXT`/`MODSEQ`）、Outbox 状态机 | `rusqlite` (`bundled` + `fts5`) |
+| `crates/mail-imap` | ⬜ M3 | 全异步 IMAP 客户端、RFC 6154 `SPECIAL-USE`、原位 `\Draft \Seen` 写入；M5 接入 `IMAP IDLE` 与 `CONDSTORE` | `async-imap`, `rustls`, `mail-parser` |
+| `crates/mail-smtp` | ⬜ M4 | 全异步 SMTP 传输、完整 MIME / 附件 / 线程头构造 | `lettre`, `rustls` |
+| `crates/mail-jmap` | ⬜ M6 | JMAP (RFC 8620/8621) 原生异步实现（后续扩展） | `reqwest` (`rustls`) / SSE EventSource |
 
 ### 关键架构决策
 
@@ -83,24 +84,91 @@
 2. **Outbox 事务状态机（根治双写一致性与防重发）**
    - 每次 `send` / 群发强制携带 `idempotency_key`，状态落盘：`Queued → Sending → Sent → ArchivedInSent`（或 `Failed`）；
    - 即使 SMTP 成功而保存 `Sent` 目录失败，后台重试也只补写远端目录，**绝不重复触发 SMTP 发信**；天然支撑群发限速与断点续发。
-3. **凭证隔离**
-   - 密码与 OAuth2 Token 全部隔离在 Daemon + OS Keychain (`SecretStore`) 内，CLI 与 Agent 进程永不直接接触敏感凭证。
+3. **跨平台凭证隔离（适配无头 Linux）**
+   - 密码与 OAuth2 Token 全部隔离在 Daemon 的 `SecretStore` 抽象内，CLI 与 AI Agent 进程永不直接接触敏感凭证；
+   - 桌面环境（macOS / Linux Desktop）：支持 OS Keyring；
+   - 无头 Linux 服务器（无 DBus / Keyring）：支持 `0600` 受限凭证文件、环境变量与外部命令（`password_cmd`，如 `systemd-creds` / `pass`）。
 4. **已拍板：单二进制双子命令**
    - 统一编译为单一二进制 `pigeon`，通过子命令区分运行形态：`pigeon daemon` 启动常驻引擎，`pigeon <cmd>` 作为极薄 CLI 客户端连接 Daemon；
    - `mail-cli` 与 `mail-daemon` 均保持为独立 library crate，由 `crates/pigeon` 负责入口串联，确保编译期隔离与零耦合。
 
 ---
 
-## 分阶段实施与 Rust 学习路线
+## AI 时代学习与协作规范
 
-> **协作方式**：AI 主导编写生产级地道 Rust 代码，老大按模块阅读代码、随时提问底层原理与设计取舍，边看边学。  
-> **前置环境**：当前本机尚未安装 `rustup` / `rustc` / `cargo`，M0 第一步先安装 Rust `stable` 工具链。
+1. **AI 工程节奏推进**：契约与边界先行（类型、错误、协议、安全护栏一次到位），按里程碑推进，减少后期返工。
+2. **全中文详细注释**：每个方法（含私有辅助函数）与关键 Rust 惯用法（如 `Arc`、`Drop`、`tokio::select!`、`TryFrom` 等）必须附带通俗中文注释，打开源码就能顺着读懂。
+3. **一阶段一 Tag**：每完成一个阶段，通过 `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check` 后提交并打附注标签（`m0`、`m1`、`m2`…），随时用 `git checkout mX` 或 `git diff m0..m1` 回看对比。
 
-| 阶段 | 交付目标 | 重点学习的 Rust 实践 |
-| :--- | :--- | :--- |
-| **M0 环境与骨架** | 安装 `rustup` stable 工具链；搭建 Cargo Workspace；完成 `mail-core` 与 `mail-protocol` | Workspace 依赖治理、Newtype 模式、`enum` 建模、`thiserror` |
-| **M1 常驻通讯** | Daemon Unix Socket 监听 + CLI `ping` / `status` / `watch` + 优雅退出 | `tokio` 异步运行时、Length-prefixed / NDJSON Framing、`broadcast`、`CancellationToken` |
-| **M2 存储引擎** | SQLite WAL + FTS5 全文表 + Schema 迁移 + Outbox 表设计 | `rusqlite` 事务封装、类型安全的仓储层抽象 |
-| **M3 IMAP/SMTP 闭环** | `AccountActor`、RFC 6154 目录发现、列表/阅读/标准草稿/线程回复/群发/移动 | Actor 并发模型（`mpsc` + `oneshot`）、`rustls`、`mail-parser`、`lettre` |
-| **M4 实时同步与护栏** | `IMAP IDLE` 推送、断线重连与对账、Outbox Worker 幂等执行、Keychain 凭证隔离 | `tokio::select!` 状态机、分布式幂等、安全边界控制 |
-| **M5 多协议扩展** | 接入 JMAP / OAuth2（Gmail & Outlook）+ 开源文档与交叉编译发布 | 零成本多后端抽象、Release 优化与打包 |
+---
+
+## 分阶段实施与 Rust 学习路线（M0 ~ M6）
+
+| 阶段 | 状态 / Tag | 核心交付 | 重点学习的 Rust 实践 | 推荐阅读入口 |
+| :--- | :---: | :--- | :--- | :--- |
+| **M0 环境与骨架** | ✅ `m0` | 外接 SSD Rust 工具链 + Cargo Workspace + `mail-core` / `mail-protocol` | Workspace 依赖治理、Newtype、`enum` 建模、`thiserror`、`serde` | `error.rs` → `model.rs` → `ids.rs` → `messages.rs` → `mail-protocol/src/lib.rs`（测试） |
+| **M1 常驻通讯** | ✅ `m1` | `mail-daemon` + `mail-cli` + 单二进制 `pigeon`（`ping`/`status`/`watch`/`shutdown`）+ 优雅退出 | `tokio`、`select!`、`Arc`、`broadcast`、`CancellationToken`、`Drop` RAII、`clap` | `pigeon/src/main.rs` → `commands.rs` → `client.rs` → `event_bus.rs` → `server.rs` |
+| **M2 本地存储与全文检索** | ⬜ `m2` | `mail-store`：SQLite WAL + FTS5 全文搜索 + Schema 迁移 + 同步游标与 Outbox 状态表 | `rusqlite` 事务封装、**异步 Tokio 桥接同步 SQLite（专用线程 / `spawn_blocking`）** | 待 M2 完成后补齐 |
+| **M3 账号配置与 IMAP 收信** | ⬜ `m3` | TOML 配置 + 跨平台 `SecretStore`（Keyring / `0600` 文件 / 环境变量 / `password_cmd`）+ `AccountActor` + `mail-imap`（RFC 6154、目录/列表/正文、移动、原位 `\Draft \Seen` 草稿） | Actor 并发模型（`mpsc` + `oneshot`）、`rustls`、`mail-parser` MIME 解析 | 待 M3 完成后补齐 |
+| **M4 SMTP 发信与幂等队列** | ⬜ `m4` | `mail-smtp`（`lettre` MIME/附件/线程头 `In-Reply-To`/`References`）+ Outbox Worker 幂等执行 + `--save-to` + 群发限速断点续发 | 后台 Worker 调度、幂等状态机流转、退避重试 | 待 M4 完成后补齐 |
+| **M5 实时推送与断线自愈** | ⬜ `m5` | `IMAP IDLE` 接通 `EventBus`（`watch --json` 推送真实新邮件）+ 心跳防半开假死 + 断线重连与 `UIDVALIDITY`/`CONDSTORE` 对账 | 复杂 `tokio::select!` 状态机、长连接自愈 | 待 M5 完成后补齐 |
+| **M6 多协议扩展与 Linux 发布** | ⬜ `m6` | JMAP / OAuth2（Gmail & Outlook）+ `systemd` unit 部署示例 + Release LTO 优化与 Linux 交叉编译发布 | 零成本多后端抽象（`MailBackend`）、打包优化 | 待 M6 完成后补齐 |
+
+---
+
+## 本项目 Rust 知识点实战索引
+
+把学过的 Rust 核心套路直接对应到本项目真实代码，方便随时查回：
+
+- **Workspace 子包与编译期门禁隔离**：[Cargo.toml](Cargo.toml)、[crates/mail-cli/Cargo.toml](crates/mail-cli/Cargo.toml)（CLI 编译期无法直接依赖数据库或 Daemon）
+- **`enum` + `match` 穷尽检查（替代 `null` / `try-catch` / 复杂继承）**：[crates/mail-core/src/error.rs](crates/mail-core/src/error.rs)（`MailError` + `exit_code()`）、[crates/mail-core/src/model.rs](crates/mail-core/src/model.rs)（`OutboxStatus` 状态机）
+- **Newtype 模式 + `TryFrom` 反序列化自动校验**：[crates/mail-core/src/ids.rs](crates/mail-core/src/ids.rs)（`string_id_newtype!` 宏、`EmailAddress` 防 CRLF 注入）
+- **`NonZeroU32` 的 niche 优化与 `#[serde(transparent)]`**：[crates/mail-core/src/ids.rs](crates/mail-core/src/ids.rs)（`MessageUid`、`Option<MessageUid>` 仅占 4 字节）
+- **用类型系统防止密钥泄漏**：[crates/mail-core/src/ids.rs](crates/mail-core/src/ids.rs)（`SecretValue` 不实现 `Serialize`/`Display`，`Debug` 输出 `[REDACTED]`）
+- **`Box<T>` 降低大枚举分支的栈内存占用**：[crates/mail-protocol/src/messages.rs](crates/mail-protocol/src/messages.rs)（`Box<OutgoingMessage>` / `Box<MessageDetail>`）
+- **NDJSON 单行帧编解码与防 OOM 护栏**：[crates/mail-protocol/src/codec.rs](crates/mail-protocol/src/codec.rs)、[crates/mail-daemon/src/server.rs](crates/mail-daemon/src/server.rs)（`take(MAX_FRAME_BYTES + 1).read_until(...)`）
+- **`clap` 宏驱动命令行参数解析与扁平子命令**：[crates/pigeon/src/main.rs](crates/pigeon/src/main.rs)（`#[derive(Parser)]`、`#[command(flatten)]`）
+- **无锁广播事件总线与原子自增序号**：[crates/mail-daemon/src/event_bus.rs](crates/mail-daemon/src/event_bus.rs)（`tokio::sync::broadcast` + `AtomicU64`）
+- **RAII（`Drop`）自动清理资源**：[crates/mail-daemon/src/server.rs](crates/mail-daemon/src/server.rs)（`SocketGuard` 退出时自动删除 `.sock` 文件）
+- **异步并发与优雅退出（`Arc::clone`、`tokio::select!`、`CancellationToken`、`TaskTracker`）**：[crates/mail-daemon/src/server.rs](crates/mail-daemon/src/server.rs)（含 `handle_watch` 退出前 `rx.try_recv()` 冲刷防竞态丢事件）
+- **单元测试紧贴源码与 Turbofish 泛型调用**：[crates/mail-core/src/lib.rs](crates/mail-core/src/lib.rs)、[crates/mail-protocol/src/lib.rs](crates/mail-protocol/src/lib.rs)
+
+---
+
+## 快速试跑（Quickstart — 当前 M1 可用）
+
+```zsh
+# 构建单二进制 pigeon（产物位于外接 SSD 的 $CARGO_TARGET_DIR）
+cargo build --bin pigeon
+
+# 终端 1：启动常驻 Daemon（日志走 stderr，stdout 保持纯净）
+cargo run --bin pigeon -- --socket /tmp/pigeon-dev.sock daemon
+
+# 终端 2：体验薄 CLI（加 --json 输出结构化 JSON / NDJSON）
+cargo run --bin pigeon -- --socket /tmp/pigeon-dev.sock ping
+cargo run --bin pigeon -- --socket /tmp/pigeon-dev.sock --json status
+cargo run --bin pigeon -- --socket /tmp/pigeon-dev.sock --json watch
+
+# 终端 3：优雅退出（watch 会收到 daemon_shutting_down 事件，.sock 自动删除）
+cargo run --bin pigeon -- --socket /tmp/pigeon-dev.sock --json shutdown
+```
+
+> Daemon 未启动时执行客户端命令，会返回语义化退出码 `6`（`DAEMON_UNAVAILABLE`）。
+
+---
+
+## 当前开发机环境备忘
+
+- **Rust 工具链**：`stable`（`minimal` + `clippy` + `rustfmt`），全部存放在外接 APFS 硬盘 `/Volumes/finger-ssd/rust/`：
+  - `RUSTUP_HOME=/Volumes/finger-ssd/rust/rustup`
+  - `CARGO_HOME=/Volumes/finger-ssd/rust/cargo`
+  - `CARGO_TARGET_DIR=/Volumes/finger-ssd/rust/target`（项目目录下不生成 `./target`）
+- **环境变量配置位置**：`/Users/finger/.zshenv`（未修改指向 dotfiles 的 `~/.zshrc`）。
+- **常用命令**：
+  ```zsh
+  cargo test --workspace                               # 运行全部单元测试
+  cargo clippy --workspace --all-targets -- -D warnings # 严格静态检查
+  cargo fmt --all -- --check                           # 格式校验
+  git tag -l -n1                                       # 查看各阶段 Tag
+  git diff m0..m1                                      # 对比相邻阶段改动
+  ```
