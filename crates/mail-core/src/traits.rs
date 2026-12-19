@@ -1,0 +1,60 @@
+//! 协议后端与凭证存储核心抽象。
+
+use std::future::Future;
+
+use crate::error::MailError;
+use crate::ids::{AccountId, FolderPath, MessageUid, SecretValue};
+use crate::model::{Folder, MessageDetail, MessageSummary, OutgoingMessage};
+
+/// 邮件协议后端统一异步抽象（IMAP / JMAP / Gmail API / Microsoft Graph）。
+///
+/// 采用 Rust 原生 RPITIT（Return Position `impl Trait` in Trait）实现零成本抽象，
+/// 无需引入 `async-trait` 宏与额外的堆分配（`Box<dyn Future>`）。
+pub trait MailBackend: Send {
+    /// 列出账号下的所有文件夹及 `SPECIAL-USE` 元信息。
+    fn list_folders(&self) -> impl Future<Output = Result<Vec<Folder>, MailError>> + Send;
+
+    /// 获取指定文件夹下的邮件摘要列表。
+    fn fetch_summaries(
+        &self,
+        folder: &FolderPath,
+        limit: u32,
+        offset: u32,
+    ) -> impl Future<Output = Result<Vec<MessageSummary>, MailError>> + Send;
+
+    /// 读取单封邮件完整详情。
+    fn fetch_message(
+        &self,
+        folder: &FolderPath,
+        uid: MessageUid,
+    ) -> impl Future<Output = Result<MessageDetail, MailError>> + Send;
+
+    /// 原位写入标准草稿（例如 IMAP `APPEND` 携带 `\Draft \Seen` 标记）。
+    fn save_draft(
+        &self,
+        folder: Option<&FolderPath>,
+        message: &OutgoingMessage,
+    ) -> impl Future<Output = Result<MessageUid, MailError>> + Send;
+
+    /// 将指定邮件从源目录移动到目标目录。
+    fn move_message(
+        &self,
+        from: &FolderPath,
+        uid: MessageUid,
+        to: &FolderPath,
+    ) -> impl Future<Output = Result<Option<MessageUid>, MailError>> + Send;
+}
+
+/// 操作系统 Keychain / 安全凭证存储抽象。
+///
+/// 仅由 `mail-daemon` 持有和调用，CLI 与 AI Agent 进程永不直接访问敏感凭证。
+pub trait SecretStore: Send + Sync {
+    /// 读取指定账号的凭证；不存在时返回 `Ok(None)`。
+    fn get_secret(&self, account: &AccountId) -> Result<Option<SecretValue>, MailError>;
+
+    /// 写入或覆盖指定账号的凭证。
+    fn set_secret(&self, account: &AccountId, secret: &SecretValue) -> Result<(), MailError>;
+
+    /// 删除指定账号的凭证。
+    fn delete_secret(&self, account: &AccountId) -> Result<(), MailError>;
+}
