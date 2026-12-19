@@ -15,13 +15,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::MailError;
 
+/// 校验字符串标识符非空且不含危险控制字符（CR/LF/NUL）。
+///
+/// 统一收口在这里，避免每个标识符类型重复写校验分支，也防止换行符注入邮件头或 IPC 行协议。
 fn validate_non_empty_no_ctrl(field: &'static str, raw: &str) -> Result<String, MailError> {
+    // 拒绝空串以及纯空格/制表符等全空白内容。
     if raw.trim().is_empty() {
         return Err(MailError::InvalidInput {
             field,
             reason: "must not be empty or whitespace-only".to_owned(),
         });
     }
+    // 拒绝 \r、\n、\0：既防邮件头注入，也防破坏 NDJSON 的“一行一帧”边界。
     if raw.contains(['\r', '\n', '\0']) {
         return Err(MailError::InvalidInput {
             field,
@@ -31,6 +36,10 @@ fn validate_non_empty_no_ctrl(field: &'static str, raw: &str) -> Result<String, 
     Ok(raw.to_owned())
 }
 
+/// 声明式宏：批量生成“包着私有 `String` 的强类型 ID”。
+///
+/// 传入类型名 `$name`（如 `AccountId`）和报错字段名 `$field`（如 `"account_id"`），
+/// 编译期会自动展开出带校验、序列化/反序列化、`Display` 等完整能力的 Newtype。
 macro_rules! string_id_newtype {
     ($(#[$meta:meta])* $name:ident, $field:literal) => {
         $(#[$meta])*
@@ -230,16 +239,20 @@ impl EmailAddress {
     /// - `address` 必须恰好包含一个 `@`，且 local 与 domain 均非空，不含空白或控制字符。
     /// - `name` 若存在，则不允许包含 CR/LF/NUL。
     pub fn new(name: Option<String>, address: impl AsRef<str>) -> Result<Self, MailError> {
+        // 第 1 步：邮箱地址本身不能为空，也不能包含 CR/LF/NUL。
         let addr = validate_non_empty_no_ctrl("email.address", address.as_ref())?;
+        // 第 2 步：禁止任何空白字符（如误把显示名和地址混在一起）。
         if addr.chars().any(char::is_whitespace) {
             return Err(MailError::InvalidInput {
                 field: "email.address",
                 reason: "must not contain whitespace".to_owned(),
             });
         }
+        // 第 3 步：按 `@` 切分，确保恰好出现一次且左右两段（local / domain）都非空。
         let mut parts = addr.split('@');
         let local = parts.next().unwrap_or_default();
         let domain = parts.next().unwrap_or_default();
+        // `parts.next().is_some()` 为 true 表示存在第二个 `@`，属于非法格式。
         if local.is_empty() || domain.is_empty() || parts.next().is_some() {
             return Err(MailError::InvalidInput {
                 field: "email.address",
@@ -248,6 +261,7 @@ impl EmailAddress {
             });
         }
 
+        // 第 4 步：校验可选显示名，拦截 CRLF 注入，并把纯空白显示名归一化为 `None`。
         let validated_name = match name {
             Some(raw_name) => {
                 if raw_name.contains(['\r', '\n', '\0']) {

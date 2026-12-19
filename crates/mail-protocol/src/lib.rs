@@ -23,19 +23,26 @@ pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 ///
 /// 优先级：`PIGEON_SOCKET` → `$XDG_RUNTIME_DIR/pigeon/pigeon.sock`
 /// → `$HOME/.pigeon/pigeon.sock` → `/tmp/pigeon.sock`。
+///
+/// 注：macOS 上 Unix Socket 路径（`sun_path`）最长只有 104 字节，
+/// 因此测试环境或用户名很长时可通过 `PIGEON_SOCKET` 显式指向短路径（如 `/tmp/...`）。
 #[must_use]
 pub fn default_socket_path() -> PathBuf {
+    // 1. 用户或测试通过环境变量显式指定时优先采用。
     if let Some(explicit) = env::var_os("PIGEON_SOCKET").filter(|v| !v.is_empty()) {
         return PathBuf::from(explicit);
     }
+    // 2. Linux 等遵循 XDG 规范的环境优先放进临时运行时目录（重启自动清理）。
     if let Some(runtime_dir) = env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(runtime_dir)
             .join("pigeon")
             .join("pigeon.sock");
     }
+    // 3. macOS 通常没有 XDG_RUNTIME_DIR，退回到当前用户家目录下的隐藏文件夹。
     if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
         return PathBuf::from(home).join(".pigeon").join("pigeon.sock");
     }
+    // 4. 极端情况下连 HOME 都没有时兜底使用 /tmp。
     PathBuf::from("/tmp/pigeon.sock")
 }
 

@@ -28,6 +28,8 @@ pub enum ClientCommand {
 }
 
 /// 执行客户端子命令并将结果输出至 `stdout`。
+///
+/// 这里只做参数校验、转发请求和渲染输出，不包含任何邮件业务逻辑。
 pub async fn execute(socket_path: PathBuf, json: bool, cmd: ClientCommand) -> Result<(), CliError> {
     let client = DaemonClient::new(socket_path);
     match cmd {
@@ -44,6 +46,7 @@ pub async fn execute(socket_path: PathBuf, json: bool, cmd: ClientCommand) -> Re
             print_response(&resp, json)
         }
         ClientCommand::Watch { account } => {
+            // 若指定了 `--account`，先在本地通过 `AccountId::new` 拦截空串或控制字符。
             let filter = match account {
                 Some(raw) => Some(AccountId::new(raw)?),
                 None => None,
@@ -55,11 +58,14 @@ pub async fn execute(socket_path: PathBuf, json: bool, cmd: ClientCommand) -> Re
     }
 }
 
+/// 将单次 RPC 响应打印到 `stdout`（支持纯净 JSON 或简洁人类可读文本）。
 fn print_response(resp: &Response, json: bool) -> Result<(), CliError> {
+    // 提前获取 `stdout` 排他锁，避免连续多次 `writeln!` 反复加解锁。
     let mut stdout = io::stdout().lock();
     if json {
         let encoded = serde_json::to_string(resp).map_err(mail_protocol::CodecError::from)?;
         writeln!(stdout, "{encoded}")?;
+        // 立刻 flush，保证管道下游（如 `jq` 或 AI Agent）马上拿到完整输出。
         stdout.flush()?;
         return Ok(());
     }
@@ -96,6 +102,7 @@ fn print_response(resp: &Response, json: bool) -> Result<(), CliError> {
     Ok(())
 }
 
+/// 将一条 `watch` 实时事件打印到 `stdout`（`--json` 模式下为单行 NDJSON）。
 fn print_event(event_env: &EventEnvelope, json: bool) -> Result<(), CliError> {
     let mut stdout = io::stdout().lock();
     if json {

@@ -32,14 +32,18 @@ struct SocketGuard {
 }
 
 impl SocketGuard {
+    /// 记录需要由本守卫负责清理的 Socket 文件路径。
     fn new(path: PathBuf) -> Self {
         Self { path }
     }
 }
 
 impl Drop for SocketGuard {
+    /// Rust 的 RAII 机制：守卫变量离开作用域（无论是正常退出还是出错/panic 展开）时，
+    /// 编译器会自动调用 `drop`，把遗留的 `.sock` 文件删掉。
     fn drop(&mut self) {
         if let Err(err) = fs::remove_file(&self.path)
+            // 文件如果已被外部提前删掉（NotFound），不算异常，避免无意义告警。
             && err.kind() != io::ErrorKind::NotFound
         {
             warn!(path = %self.path.display(), error = %err, "failed to remove socket file");
@@ -103,13 +107,16 @@ impl DaemonHandle {
 ///
 /// 返回前已完成 Socket 权限设置（`0600`）并发布了 `Event::DaemonReady`。
 pub async fn start(config: DaemonConfig) -> Result<DaemonHandle, MailError> {
+    // 第 1 步：建好父目录，并检查是否已有存活 Daemon 占用（若只是死文件则先删掉）。
     prepare_socket_path(&config.socket_path).await?;
+    // 第 2 步：真正向操作系统申请绑定 Unix Domain Socket 文件。
     let listener = UnixListener::bind(&config.socket_path).map_err(|err| {
         MailError::Internal(format!(
             "failed to bind socket `{}`: {err}",
             config.socket_path.display()
         ))
     })?;
+    // 第 3 步：立刻把 Socket 权限收紧到 0600（仅当前用户可读写），防止同机其他账号连入。
     restrict_socket_permissions(&config.socket_path)?;
 
     let pid = process::id();
@@ -117,6 +124,8 @@ pub async fn start(config: DaemonConfig) -> Result<DaemonHandle, MailError> {
     let shutdown = CancellationToken::new();
     let socket_path_str = config.socket_path.display().to_string();
 
+    // 第 4 步：把只读/内部同步的共享状态装进 `Arc`（原子引用计数指针），
+    // 这样后面每个客户端连接协程都能零拷贝共享同一份状态，无需 `Mutex`。
     let state = Arc::new(ServerState {
         pid,
         started_at: Instant::now(),
@@ -125,6 +134,7 @@ pub async fn start(config: DaemonConfig) -> Result<DaemonHandle, MailError> {
         shutdown: shutdown.clone(),
     });
 
+    // 把 Socket 守卫的所有权交给后台 accept 循环：循环彻底退出时才会删除 .sock 文件。
     let guard = SocketGuard::new(config.socket_path.clone());
     event_bus.publish(Event::DaemonReady { pid });
     info!(
@@ -133,6 +143,7 @@ pub async fn start(config: DaemonConfig) -> Result<DaemonHandle, MailError> {
         "pigeon daemon listening"
     );
 
+    // 第 5 步：用 `tokio::spawn` 把 accept 循环丢到后台异步执行，函数立刻返回句柄。
     let accept_task = tokio::spawn(accept_loop(listener, state, guard));
     Ok(DaemonHandle {
         socket_path: config.socket_path,
@@ -147,6 +158,9 @@ pub async fn run(config: DaemonConfig) -> Result<(), MailError> {
     let handle = start(config).await?;
     let shutdown_token = handle.shutdown_token();
 
+    // `tokio::select!` 会同时等待多个异步事件，哪个先发生就走哪条分支（其余分支自动取消）：
+    // - 分支 1：有客户端发了 `pigeon shutdown`，`shutdown_token` 被 cancel
+    // - 分支 2：终端按了 Ctrl+C（SIGINT）或系统发来 SIGTERM
     tokio::select! {
         () = shutdown_token.cancelled() => {
             info!("shutdown requested via IPC");
@@ -157,9 +171,11 @@ pub async fn run(config: DaemonConfig) -> Result<(), MailError> {
         }
     }
 
+    // 等待后台 accept 循环把所有在途连接排空、并触发 SocketGuard 清理文件。
     handle.wait().await
 }
 
+/// 准备 Socket 路径：自动创建父目录、防重复启动、清理异常退出残留的死 Socket 文件。
 async fn prepare_socket_path(socket_path: &Path) -> Result<(), MailError> {
     if let Some(parent) = socket_path.parent()
         && !parent.as_os_str().is_empty()
@@ -173,7 +189,7 @@ async fn prepare_socket_path(socket_path: &Path) -> Result<(), MailError> {
     }
 
     if socket_path.exists() {
-        // 先探测是否已有存活 Daemon 占用此 Socket。
+        // 先试着连一下：能连上说明真的有另一个存活 Daemon 正在监听，必须拒绝启动。
         if UnixStream::connect(socket_path).await.is_ok() {
             return Err(MailError::Conflict {
                 reason: format!(
@@ -182,7 +198,7 @@ async fn prepare_socket_path(socket_path: &Path) -> Result<(), MailError> {
                 ),
             });
         }
-        // 连接失败说明是上次异常退出的残留死文件，安全清理。
+        // 连不上说明是上次进程崩溃（如 SIGKILL）留下的残留死文件，安全删除即可。
         fs::remove_file(socket_path).map_err(|err| {
             MailError::Internal(format!(
                 "failed to remove stale socket `{}`: {err}",
@@ -194,6 +210,9 @@ async fn prepare_socket_path(socket_path: &Path) -> Result<(), MailError> {
     Ok(())
 }
 
+/// 将 Unix Domain Socket 文件权限设为 `0600`（仅文件所有者可读写）。
+///
+/// 这是本地多用户系统的安全边界：只有当前账号启动的 CLI 才能连接本 Daemon。
 #[cfg(unix)]
 fn restrict_socket_permissions(socket_path: &Path) -> Result<(), MailError> {
     use std::os::unix::fs::PermissionsExt;
@@ -206,6 +225,7 @@ fn restrict_socket_permissions(socket_path: &Path) -> Result<(), MailError> {
     })
 }
 
+/// 挂起等待操作系统终止信号（Unix 下同时监听 `SIGINT`/`Ctrl+C` 和 `SIGTERM`）。
 async fn wait_for_termination_signal() {
     #[cfg(unix)]
     {
@@ -218,6 +238,8 @@ async fn wait_for_termination_signal() {
                 if let Ok(ref mut stream) = sigterm {
                     let _ = stream.recv().await;
                 } else {
+                    // 注册 SIGTERM 失败时用一个永远不会完成的 Future 占位，
+                    // 这样 `select!` 仍能继续等待上面的 Ctrl+C，而不会立刻误退出。
                     std::future::pending::<()>().await;
                 }
             } => {}
@@ -230,7 +252,12 @@ async fn wait_for_termination_signal() {
     }
 }
 
+/// 主监听循环：不断接收新客户端连接，并为每条连接派发独立异步任务。
+///
+/// 参数 `_guard` 虽然函数体里没显式使用，但它的所有权被移动到这里，
+/// 只要循环结束退出，Rust 就会自动 Drop `_guard` 删除 `.sock` 文件。
 async fn accept_loop(listener: UnixListener, state: Arc<ServerState>, _guard: SocketGuard) {
+    // `TaskTracker` 用来登记所有正在跑的连接任务，方便退出时统一等待它们收尾。
     let tracker = TaskTracker::new();
 
     loop {
@@ -242,6 +269,7 @@ async fn accept_loop(listener: UnixListener, state: Arc<ServerState>, _guard: So
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _addr)) => {
+                        // `Arc::clone` 只把引用计数 +1，并不会深拷贝整个 ServerState。
                         let conn_state = Arc::clone(&state);
                         tracker.spawn(async move {
                             if let Err(err) = handle_connection(stream, conn_state).await {
@@ -257,6 +285,7 @@ async fn accept_loop(listener: UnixListener, state: Arc<ServerState>, _guard: So
         }
     }
 
+    // 停止接收新任务，并在超时上限内等待所有已接单的连接任务优雅收尾。
     tracker.close();
     if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, tracker.wait())
         .await
@@ -269,10 +298,13 @@ async fn accept_loop(listener: UnixListener, state: Arc<ServerState>, _guard: So
     }
 }
 
+/// 处理单个客户端连接：有界读取一帧请求 → 解码与版本检查 → 分发到对应分支。
 async fn handle_connection(stream: UnixStream, state: Arc<ServerState>) -> io::Result<()> {
+    // 把双向 Socket 拆成独立的“读半部”和“写半部”，方便 `watch` 模式下同时收/发而不冲突。
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 
+    // 1. 带上限地读取一行 NDJSON，防止恶意/异常大包撑爆内存。
     let raw_line = match read_bounded_line(&mut reader).await? {
         ReadLine::Eof => return Ok(()),
         ReadLine::TooLarge { size } => {
@@ -291,6 +323,7 @@ async fn handle_connection(stream: UnixStream, state: Arc<ServerState>) -> io::R
         ReadLine::Line(bytes) => bytes,
     };
 
+    // 2. JSON 解码（内部会顺带触发 `mail-core` 所有 Newtype 的校验防线）。
     let envelope: RequestEnvelope = match decode_line(&raw_line) {
         Ok(env) => env,
         Err(codec_err) => {
@@ -300,6 +333,7 @@ async fn handle_connection(stream: UnixStream, state: Arc<ServerState>) -> io::R
         }
     };
 
+    // 3. 校验 IPC 协议主版本号，防止新旧版本客户端/服务端静默误解析。
     if envelope.protocol_version != PROTOCOL_VERSION {
         let err = MailError::InvalidInput {
             field: "protocol_version",
@@ -312,6 +346,7 @@ async fn handle_connection(stream: UnixStream, state: Arc<ServerState>) -> io::R
         return Ok(());
     }
 
+    // 4. 按请求枚举分支执行；未实现的新阶段方法会返回明确错误而不是 panic。
     match envelope.request {
         Request::Watch { account } => {
             handle_watch(envelope.id, account, reader, write_half, &state).await?;
@@ -337,6 +372,7 @@ async fn handle_connection(stream: UnixStream, state: Arc<ServerState>) -> io::R
             .await?;
         }
         Request::Shutdown => {
+            // 先把确认回包写回给客户端并 flush，再广播退出事件并取消令牌。
             write_frame(
                 &mut write_half,
                 &ResponseEnvelope::ok(envelope.id, Response::ShutdownAck),
@@ -364,6 +400,7 @@ async fn handle_connection(stream: UnixStream, state: Arc<ServerState>) -> io::R
     Ok(())
 }
 
+/// 处理 `watch` 长连接：持续把匹配账号过滤条件的事件推送给客户端。
 async fn handle_watch(
     req_id: u64,
     account_filter: Option<AccountId>,
@@ -371,15 +408,22 @@ async fn handle_watch(
     mut write_half: tokio::net::unix::OwnedWriteHalf,
     state: &ServerState,
 ) -> io::Result<()> {
-    // 关键顺序：先订阅再回复 WatchStarted，防止竞态丢失订阅瞬间的事件。
+    // 关键顺序：必须“先订阅，再回复 WatchStarted”！
+    // 如果顺序反过来，客户端刚收到 WatchStarted 到服务端真正调用 subscribe() 之间
+    // 发生的事件就会悄悄丢掉。
     let mut rx = state.event_bus.subscribe();
     let ack = Response::WatchStarted {
         account: account_filter.clone(),
     };
     write_frame(&mut write_half, &ResponseEnvelope::ok(req_id, ack)).await?;
 
+    // 用于探测客户端是否断开连接的丢弃缓冲区（watch 客户端不会再发请求数据）。
     let mut discard = [0_u8; 64];
     loop {
+        // 三路并发等待：
+        // 1) 事件总线来新事件 → 过账号过滤后推给客户端
+        // 2) 客户端关闭了连接（读到 EOF = 0 或出错） → 主动结束本协程释放资源
+        // 3) Daemon 收到退出信号 → 尽量把已入队事件发完再断开
         tokio::select! {
             recv = rx.recv() => {
                 match recv {
@@ -391,6 +435,7 @@ async fn handle_watch(
                             break;
                         }
                     }
+                    // 该订阅者读取太慢导致环形缓冲被覆盖：记告警后继续消费最新事件。
                     Err(RecvError::Lagged(skipped)) => {
                         warn!(skipped, "watch subscriber lagged behind event bus");
                     }
@@ -404,7 +449,9 @@ async fn handle_watch(
                 }
             }
             () = state.shutdown.cancelled() => {
-                // 尽量把退出前已入队的事件（如 DaemonShuttingDown）冲刷给订阅者后再关闭。
+                // 修复 select! 竞态：退出瞬间 `rx.recv()` 和 `shutdown.cancelled()`
+                // 可能同时就绪；若先选中了退出分支，用 `try_recv()` 把缓冲里残余的事件
+                // （尤其是 `DaemonShuttingDown`）冲刷给客户端后再关闭连接。
                 while let Ok(event_env) = rx.try_recv() {
                     if matches_account_filter(&event_env, account_filter.as_ref()) {
                         write_frame(&mut write_half, &event_env).await?;
@@ -418,6 +465,10 @@ async fn handle_watch(
     Ok(())
 }
 
+/// 判断事件是否满足 `watch --account <id>` 过滤条件。
+///
+/// 全局生命周期事件（`DaemonReady` / `DaemonShuttingDown`）始终放行，
+/// 确保按账号过滤的订阅者也能感知 Daemon 退出。
 fn matches_account_filter(event_env: &EventEnvelope, filter: Option<&AccountId>) -> bool {
     let Some(expected) = filter else {
         return true;
@@ -431,12 +482,20 @@ fn matches_account_filter(event_env: &EventEnvelope, filter: Option<&AccountId>)
     }
 }
 
+/// 有界单行读取结果。
 enum ReadLine {
+    /// 对端正常关闭连接（未读到任何字节）。
     Eof,
+    /// 单行长度超过了 `MAX_FRAME_BYTES`。
     TooLarge { size: usize },
+    /// 成功读取到一行字节（通常包含末尾 `\n`）。
     Line(Vec<u8>),
 }
 
+/// 带最大字节数上限地读取一行 NDJSON，防止恶意超长输入导致 OOM。
+///
+/// 技巧：用 `.take(MAX_FRAME_BYTES + 1)` 把读取上限多放 1 字节；
+/// 只要实际读到超过 `MAX_FRAME_BYTES`，就能立刻判定超长，而不必等对端发完 `\n`。
 async fn read_bounded_line<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
 ) -> io::Result<ReadLine> {
@@ -455,6 +514,7 @@ async fn read_bounded_line<R: tokio::io::AsyncRead + Unpin>(
     Ok(ReadLine::Line(buf))
 }
 
+/// 将任意可序列化响应或事件编码为单行 NDJSON 写入 Socket 并立即 `flush`。
 async fn write_frame<T: serde::Serialize>(
     writer: &mut tokio::net::unix::OwnedWriteHalf,
     value: &T,
@@ -465,6 +525,7 @@ async fn write_frame<T: serde::Serialize>(
     writer.flush().await
 }
 
+/// 将编解码错误转换为可经由 IPC 返回的结构化 `RpcError`（统一映射为输入错误退出码 `2`）。
 fn codec_error_to_rpc_error(err: &CodecError) -> RpcError {
     let code = match err {
         CodecError::FrameTooLarge { .. } => "FRAME_TOO_LARGE",
@@ -479,6 +540,7 @@ fn codec_error_to_rpc_error(err: &CodecError) -> RpcError {
     }
 }
 
+/// 返回请求方法对应的稳定字符串名称，用于错误提示与日志。
 const fn request_name(req: &Request) -> &'static str {
     match req {
         Request::Ping => "ping",

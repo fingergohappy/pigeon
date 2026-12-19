@@ -19,9 +19,14 @@ pub struct EventBus {
 
 impl EventBus {
     /// 创建指定缓冲容量的事件总线（容量至少为 `1`）。
+    ///
+    /// `tokio::sync::broadcast::channel` 底层是一个固定长度的环形缓冲区：
+    /// 某个订阅者读得太慢时，旧消息会被覆盖，下次读取时会收到 `RecvError::Lagged(跳过的条数)`，
+    /// 从而保证慢客户端不会拖垮整个 Daemon 的内存。
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         let cap = capacity.max(1);
+        // 丢弃初始返回的 Receiver；以后每个 `watch` 连接自己调 `subscribe()` 拿独立游标。
         let (sender, _) = broadcast::channel(cap);
         Self {
             sender,
@@ -34,13 +39,18 @@ impl EventBus {
     /// 当前若无订阅者，静默丢弃而不阻塞调用方。
     #[allow(clippy::must_use_candidate)]
     pub fn publish(&self, event: Event) -> u64 {
+        // 原子自增：多协程并发发布事件也不用加 Mutex 锁。
+        // `Ordering::Relaxed` 足够，因为这里只需要序号全局唯一递增，不靠它同步其他内存变量。
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let envelope = EventEnvelope::new(seq, OffsetDateTime::now_utc(), event);
+        // 没有客户端订阅时 `send` 会返回 Err，但这属于正常现象，直接忽略即可。
         let _ = self.sender.send(envelope);
         seq
     }
 
     /// 订阅后续新产生的事件。
+    ///
+    /// 注意：只会收到调用 `subscribe()` 之后新发布的消息，不会回放历史事件。
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<EventEnvelope> {
         self.sender.subscribe()

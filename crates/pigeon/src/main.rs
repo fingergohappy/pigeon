@@ -11,6 +11,7 @@ use mail_protocol::default_socket_path;
 use serde_json::json;
 use tracing_subscriber::EnvFilter;
 
+/// 顶层命令行参数（由 `clap` 在编译期自动生成解析与 `--help` 文本）。
 #[derive(Debug, Parser)]
 #[command(
     name = "pigeon",
@@ -19,6 +20,8 @@ use tracing_subscriber::EnvFilter;
 )]
 struct Cli {
     /// Unix Domain Socket 路径（也可通过环境变量 `PIGEON_SOCKET` 指定）。
+    ///
+    /// `global = true` 表示 `--socket` 既可以写在子命令前，也可以写在子命令后。
     #[arg(long, global = true, env = "PIGEON_SOCKET")]
     socket: Option<PathBuf>,
 
@@ -30,19 +33,26 @@ struct Cli {
     command: TopCommand,
 }
 
+/// 顶层子命令：单二进制双模式分流入口。
 #[derive(Debug, Subcommand)]
 enum TopCommand {
-    /// 启动常驻邮件引擎守护进程。
+    /// 启动常驻邮件引擎守护进程（`pigeon daemon`）。
     Daemon {
         /// 实时事件总线缓冲容量。
         #[arg(long, default_value_t = DEFAULT_EVENT_BUS_CAPACITY)]
         event_bus_capacity: usize,
     },
     /// 极薄客户端子命令。
+    ///
+    /// `#[command(flatten)]` 会把 `ClientCommand` 里的 `ping`、`status`、`watch` 等
+    /// 扁平合并到顶层，用户直接敲 `pigeon ping` 而不是 `pigeon client ping`。
     #[command(flatten)]
     Client(ClientCommand),
 }
 
+/// 初始化 Daemon 结构化日志订阅器。
+///
+/// 日志级别优先读取环境变量 `RUST_LOG`（如 `RUST_LOG=debug`），未设置时默认 `info`。
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     // 日志严格写入 stderr，保证 stdout 纯净可供脚本与 AI Agent 解析 JSON。
@@ -53,6 +63,10 @@ fn init_tracing() {
         .try_init();
 }
 
+/// 程序入口。
+///
+/// `#[tokio::main]` 会在编译期自动生成 Tokio 多线程异步运行时，
+/// 让我们能直接写 `async fn main()` 并用 `.await` 调用 Daemon 和 CLI。
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -61,6 +75,7 @@ async fn main() -> ExitCode {
 
     match cli.command {
         TopCommand::Daemon { event_bus_capacity } => {
+            // 仅在 daemon 模式下初始化 tracing，让极薄 CLI 启动更快、零额外输出。
             init_tracing();
             let config = DaemonConfig {
                 socket_path,
@@ -78,12 +93,14 @@ async fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 emit_cli_error(&err, json);
+                // 按领域错误返回语义化退出码（如 Daemon 未启动返回 6）。
                 ExitCode::from(err.exit_code())
             }
         },
     }
 }
 
+/// 将 CLI 客户端错误输出到 `stderr`（`--json` 模式下输出结构化 JSON）。
 fn emit_cli_error(err: &CliError, json: bool) {
     let mut stderr = io::stderr().lock();
     if json {
@@ -93,6 +110,7 @@ fn emit_cli_error(err: &CliError, json: bool) {
     }
 }
 
+/// 将 Daemon 启动/运行错误输出到 `stderr`（`--json` 模式下输出结构化 JSON）。
 fn emit_daemon_error(err: &mail_core::MailError, json: bool) {
     let mut stderr = io::stderr().lock();
     if json {

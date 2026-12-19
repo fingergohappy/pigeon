@@ -31,7 +31,9 @@ pub enum CodecError {
 ///
 /// 若结果（含换行符）超过 [`MAX_FRAME_BYTES`]，则返回 [`CodecError::FrameTooLarge`]。
 pub fn encode_line<T: Serialize>(value: &T) -> Result<Vec<u8>, CodecError> {
+    // `serde_json::to_vec` 输出紧凑单行 JSON，天然不包含未转义换行符。
     let mut buf = serde_json::to_vec(value)?;
+    // 提前把即将追加的 `\n`（1 字节）算进总长度；`saturating_add` 防止极值溢出。
     let frame_len = buf.len().saturating_add(1);
     if frame_len > MAX_FRAME_BYTES {
         return Err(CodecError::FrameTooLarge {
@@ -47,6 +49,7 @@ pub fn encode_line<T: Serialize>(value: &T) -> Result<Vec<u8>, CodecError> {
 ///
 /// 允许末尾携带 `\n` 或 `\r\n`；拒绝超长帧与空帧。
 pub fn decode_line<T: DeserializeOwned>(line: &[u8]) -> Result<T, CodecError> {
+    // 先检查字节长度再解析 JSON，避免异常大包把内存和 CPU 吃满。
     if line.len() > MAX_FRAME_BYTES {
         return Err(CodecError::FrameTooLarge {
             size: line.len(),
@@ -54,12 +57,15 @@ pub fn decode_line<T: DeserializeOwned>(line: &[u8]) -> Result<T, CodecError> {
         });
     }
     let trimmed = strip_line_ending(line);
+    // 空行或纯空白行直接视为无效帧，给出清晰的 `EmptyFrame` 错误。
     if trimmed.is_empty() || trimmed.iter().all(u8::is_ascii_whitespace) {
         return Err(CodecError::EmptyFrame);
     }
+    // 反序列化时会自动触发 `mail-core` 里 Newtype 的 `TryFrom` 领域校验。
     Ok(serde_json::from_slice(trimmed)?)
 }
 
+/// 剥离行尾的 `\n` 或 `\r\n`（兼容不同客户端换行风格），保留正文内容不变。
 fn strip_line_ending(mut bytes: &[u8]) -> &[u8] {
     if let Some(rest) = bytes.strip_suffix(b"\n") {
         bytes = rest;
