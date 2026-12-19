@@ -12,6 +12,7 @@ use mail_protocol::{
     CodecError, DaemonStatus, Event, EventEnvelope, PROTOCOL_VERSION, Request, RequestEnvelope,
     Response, ResponseEnvelope, RpcError, decode_line, encode_line,
 };
+use mail_store::AsyncMailStore;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast::error::RecvError;
@@ -20,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, info, warn};
 
-use crate::config::DaemonConfig;
+use crate::config::{DaemonConfig, StoreLocation};
 use crate::event_bus::EventBus;
 
 /// 优雅退出时等待在途连接排空的超时时间。
@@ -57,6 +58,7 @@ struct ServerState {
     started_at: Instant,
     socket_path: String,
     event_bus: EventBus,
+    store: AsyncMailStore,
     shutdown: CancellationToken,
 }
 
@@ -64,6 +66,7 @@ struct ServerState {
 pub struct DaemonHandle {
     socket_path: PathBuf,
     event_bus: EventBus,
+    store: AsyncMailStore,
     shutdown: CancellationToken,
     accept_task: JoinHandle<()>,
 }
@@ -79,6 +82,12 @@ impl DaemonHandle {
     #[must_use]
     pub fn event_bus(&self) -> EventBus {
         self.event_bus.clone()
+    }
+
+    /// 返回异步存储克隆句柄，供外部模块或集成测试写入/查询数据。
+    #[must_use]
+    pub fn store(&self) -> AsyncMailStore {
+        self.store.clone()
     }
 
     /// 返回取消令牌克隆句柄。
@@ -107,16 +116,21 @@ impl DaemonHandle {
 ///
 /// 返回前已完成 Socket 权限设置（`0600`）并发布了 `Event::DaemonReady`。
 pub async fn start(config: DaemonConfig) -> Result<DaemonHandle, MailError> {
-    // 第 1 步：建好父目录，并检查是否已有存活 Daemon 占用（若只是死文件则先删掉）。
+    // 第 1 步：打开 SQLite 存储（在专用 OS 线程独占连接，避免阻塞 Tokio 线程）。
+    let store = match config.store {
+        StoreLocation::File(path) => AsyncMailStore::open(path).await?,
+        StoreLocation::Memory => AsyncMailStore::open_in_memory().await?,
+    };
+    // 第 2 步：建好父目录，并检查是否已有存活 Daemon 占用（若只是死文件则先删掉）。
     prepare_socket_path(&config.socket_path).await?;
-    // 第 2 步：真正向操作系统申请绑定 Unix Domain Socket 文件。
+    // 第 3 步：真正向操作系统申请绑定 Unix Domain Socket 文件。
     let listener = UnixListener::bind(&config.socket_path).map_err(|err| {
         MailError::Internal(format!(
             "failed to bind socket `{}`: {err}",
             config.socket_path.display()
         ))
     })?;
-    // 第 3 步：立刻把 Socket 权限收紧到 0600（仅当前用户可读写），防止同机其他账号连入。
+    // 第 4 步：立刻把 Socket 权限收紧到 0600（仅当前用户可读写），防止同机其他账号连入。
     restrict_socket_permissions(&config.socket_path)?;
 
     let pid = process::id();
@@ -124,13 +138,14 @@ pub async fn start(config: DaemonConfig) -> Result<DaemonHandle, MailError> {
     let shutdown = CancellationToken::new();
     let socket_path_str = config.socket_path.display().to_string();
 
-    // 第 4 步：把只读/内部同步的共享状态装进 `Arc`（原子引用计数指针），
+    // 第 5 步：把只读/内部同步的共享状态装进 `Arc`（原子引用计数指针），
     // 这样后面每个客户端连接协程都能零拷贝共享同一份状态，无需 `Mutex`。
     let state = Arc::new(ServerState {
         pid,
         started_at: Instant::now(),
         socket_path: socket_path_str,
         event_bus: event_bus.clone(),
+        store: store.clone(),
         shutdown: shutdown.clone(),
     });
 
@@ -143,11 +158,12 @@ pub async fn start(config: DaemonConfig) -> Result<DaemonHandle, MailError> {
         "pigeon daemon listening"
     );
 
-    // 第 5 步：用 `tokio::spawn` 把 accept 循环丢到后台异步执行，函数立刻返回句柄。
+    // 第 6 步：用 `tokio::spawn` 把 accept 循环丢到后台异步执行，函数立刻返回句柄。
     let accept_task = tokio::spawn(accept_loop(listener, state, guard));
     Ok(DaemonHandle {
         socket_path: config.socket_path,
         event_bus,
+        store,
         shutdown,
         accept_task,
     })
@@ -346,30 +362,10 @@ async fn handle_connection(stream: UnixStream, state: Arc<ServerState>) -> io::R
         return Ok(());
     }
 
-    // 4. 按请求枚举分支执行；未实现的新阶段方法会返回明确错误而不是 panic。
+    // 4. 按请求枚举分支执行：`watch` 为长连接流模式，其余为单次请求-响应。
     match envelope.request {
         Request::Watch { account } => {
             handle_watch(envelope.id, account, reader, write_half, &state).await?;
-        }
-        Request::Ping => {
-            let resp = Response::Pong {
-                pid: state.pid,
-                protocol_version: PROTOCOL_VERSION,
-            };
-            write_frame(&mut write_half, &ResponseEnvelope::ok(envelope.id, resp)).await?;
-        }
-        Request::Status => {
-            let status = DaemonStatus {
-                pid: state.pid,
-                uptime_secs: state.started_at.elapsed().as_secs(),
-                socket_path: state.socket_path.clone(),
-                accounts: Vec::new(),
-            };
-            write_frame(
-                &mut write_half,
-                &ResponseEnvelope::ok(envelope.id, Response::Status(status)),
-            )
-            .await?;
         }
         Request::Shutdown => {
             // 先把确认回包写回给客户端并 flush，再广播退出事件并取消令牌。
@@ -383,21 +379,88 @@ async fn handle_connection(stream: UnixStream, state: Arc<ServerState>) -> io::R
                 state.shutdown.cancel();
             }
         }
-        Request::ListAccounts => {
-            write_frame(
-                &mut write_half,
-                &ResponseEnvelope::ok(envelope.id, Response::Accounts(Vec::new())),
-            )
-            .await?;
-        }
-        unimplemented => {
-            let method = request_name(&unimplemented);
-            let err = MailError::Internal(format!("method `{method}` is not implemented yet"));
-            write_frame(&mut write_half, &ResponseEnvelope::err(envelope.id, err)).await?;
+        req => {
+            let reply = dispatch_request(envelope.id, req, &state).await;
+            write_frame(&mut write_half, &reply).await?;
         }
     }
 
     Ok(())
+}
+
+/// 分发单次请求-响应类 RPC 命令，统一返回 [`ResponseEnvelope`]。
+async fn dispatch_request(req_id: u64, request: Request, state: &ServerState) -> ResponseEnvelope {
+    let result = match request {
+        Request::Ping => Ok(Response::Pong {
+            pid: state.pid,
+            protocol_version: PROTOCOL_VERSION,
+        }),
+        Request::Status => Ok(Response::Status(DaemonStatus {
+            pid: state.pid,
+            uptime_secs: state.started_at.elapsed().as_secs(),
+            socket_path: state.socket_path.clone(),
+            accounts: Vec::new(),
+        })),
+        Request::ListAccounts => state.store.list_accounts().await.map(Response::Accounts),
+        Request::ListFolders { account } => state
+            .store
+            .list_folders(account)
+            .await
+            .map(Response::Folders),
+        Request::ListMessages {
+            account,
+            folder,
+            limit,
+            offset,
+        } => state
+            .store
+            .list_messages(account, folder, limit, offset)
+            .await
+            .map(Response::Messages),
+        Request::ReadMessage {
+            account,
+            folder,
+            uid,
+        } => match state.store.get_message(account, folder.clone(), uid).await {
+            Ok(Some(detail)) => Ok(Response::Message(Box::new(detail))),
+            Ok(None) => Err(MailError::MessageNotFound { folder, uid }),
+            Err(err) => Err(err),
+        },
+        Request::SendMessage {
+            account,
+            idempotency_key,
+            message,
+        } => {
+            // 先幂等落盘到 Outbox，再向 EventBus 广播状态更新（后续 M4 的 Outbox Worker 会接力发信）。
+            state
+                .store
+                .enqueue_outbox(account.clone(), idempotency_key.clone(), *message)
+                .await
+                .map(|record| {
+                    state.event_bus.publish(Event::OutboxUpdated {
+                        account,
+                        outbox_id: record.id,
+                        status: record.status.clone(),
+                    });
+                    Response::SendQueued {
+                        outbox_id: record.id,
+                        idempotency_key,
+                        status: record.status,
+                    }
+                })
+        }
+        unimplemented => {
+            let method = request_name(&unimplemented);
+            Err(MailError::Internal(format!(
+                "method `{method}` is not implemented yet"
+            )))
+        }
+    };
+
+    match result {
+        Ok(data) => ResponseEnvelope::ok(req_id, data),
+        Err(err) => ResponseEnvelope::err(req_id, err),
+    }
 }
 
 /// 处理 `watch` 长连接：持续把匹配账号过滤条件的事件推送给客户端。

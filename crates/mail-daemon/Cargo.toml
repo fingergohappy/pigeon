@@ -10,6 +10,7 @@ workspace = true
 [dependencies]
 mail-core.workspace = true
 mail-protocol.workspace = true
+mail-store.workspace = true
 serde.workspace = true
 time.workspace = true
 tokio.workspace = true

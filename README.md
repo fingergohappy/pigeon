@@ -70,7 +70,7 @@
 | `crates/mail-daemon` | ✅ M1 | 常驻引擎（library）：IPC 服务端、`broadcast` EventBus；后续接入 `AccountActor`、Outbox Worker、跨平台 `SecretStore` | `tokio`, `tokio-util` (`CancellationToken`), `tracing` |
 | `crates/mail-cli` | ✅ M1 | 极薄 CLI 客户端（library，编译期零依赖 `mail-daemon`，支持 JSON 输出与 `watch --json`） | `clap` (derive), `serde_json` |
 | `crates/pigeon` | ✅ M1 | 单二进制入口：串联 `pigeon daemon` 与 `pigeon <cmd>`，保持 CLI 与 Daemon 编译期隔离 | `mail-cli`, `mail-daemon` |
-| `crates/mail-store` | ⬜ M2 | 本地缓存与持久化：SQLite (WAL + FTS5 全文检索)、Schema 迁移、同步游标（`UIDVALIDITY`/`UIDNEXT`/`MODSEQ`）、Outbox 状态机 | `rusqlite` (`bundled` + `fts5`) |
+| `crates/mail-store` | ✅ M2 | 本地缓存与持久化：SQLite (WAL + FTS5 全文检索)、Schema 迁移、同步游标（`UIDVALIDITY`/`UIDNEXT`/`MODSEQ`）、Outbox 状态机与专用 DB 线程 | `rusqlite` (`bundled`), `tokio` (`mpsc`/`oneshot`) |
 | `crates/mail-imap` | ⬜ M3 | 全异步 IMAP 客户端、RFC 6154 `SPECIAL-USE`、原位 `\Draft \Seen` 写入；M5 接入 `IMAP IDLE` 与 `CONDSTORE` | `async-imap`, `rustls`, `mail-parser` |
 | `crates/mail-smtp` | ⬜ M4 | 全异步 SMTP 传输、完整 MIME / 附件 / 线程头构造 | `lettre`, `rustls` |
 | `crates/mail-jmap` | ⬜ M6 | JMAP (RFC 8620/8621) 原生异步实现（后续扩展） | `reqwest` (`rustls`) / SSE EventSource |
@@ -108,7 +108,7 @@
 | :--- | :---: | :--- | :--- | :--- |
 | **M0 环境与骨架** | ✅ `m0` | 外接 SSD Rust 工具链 + Cargo Workspace + `mail-core` / `mail-protocol` | Workspace 依赖治理、Newtype、`enum` 建模、`thiserror`、`serde` | `error.rs` → `model.rs` → `ids.rs` → `messages.rs` → `mail-protocol/src/lib.rs`（测试） |
 | **M1 常驻通讯** | ✅ `m1` | `mail-daemon` + `mail-cli` + 单二进制 `pigeon`（`ping`/`status`/`watch`/`shutdown`）+ 优雅退出 | `tokio`、`select!`、`Arc`、`broadcast`、`CancellationToken`、`Drop` RAII、`clap` | `pigeon/src/main.rs` → `commands.rs` → `client.rs` → `event_bus.rs` → `server.rs` |
-| **M2 本地存储与全文检索** | ⬜ `m2` | `mail-store`：SQLite WAL + FTS5 全文搜索 + Schema 迁移 + 同步游标与 Outbox 状态表 | `rusqlite` 事务封装、**异步 Tokio 桥接同步 SQLite（专用线程 / `spawn_blocking`）** | 待 M2 完成后补齐 |
+| **M2 本地存储与全文检索** | ✅ `m2` | `mail-store`：SQLite WAL + FTS5 全文搜索 + Schema 迁移 + 同步游标与 Outbox 状态表 + 接入 Daemon | `rusqlite` 事务、**异步 Tokio 桥接同步 SQLite（专用线程 + `mpsc`/`oneshot`）** | `migrations.rs` → `outbox.rs` → `store.rs` → `async_store.rs` |
 | **M3 账号配置与 IMAP 收信** | ⬜ `m3` | TOML 配置 + 跨平台 `SecretStore`（Keyring / `0600` 文件 / 环境变量 / `password_cmd`）+ `AccountActor` + `mail-imap`（RFC 6154、目录/列表/正文、移动、原位 `\Draft \Seen` 草稿） | Actor 并发模型（`mpsc` + `oneshot`）、`rustls`、`mail-parser` MIME 解析 | 待 M3 完成后补齐 |
 | **M4 SMTP 发信与幂等队列** | ⬜ `m4` | `mail-smtp`（`lettre` MIME/附件/线程头 `In-Reply-To`/`References`）+ Outbox Worker 幂等执行 + `--save-to` + 群发限速断点续发 | 后台 Worker 调度、幂等状态机流转、退避重试 | 待 M4 完成后补齐 |
 | **M5 实时推送与断线自愈** | ⬜ `m5` | `IMAP IDLE` 接通 `EventBus`（`watch --json` 推送真实新邮件）+ 心跳防半开假死 + 断线重连与 `UIDVALIDITY`/`CONDSTORE` 对账 | 复杂 `tokio::select!` 状态机、长连接自愈 | 待 M5 完成后补齐 |
@@ -132,6 +132,9 @@
 - **RAII（`Drop`）自动清理资源**：[crates/mail-daemon/src/server.rs](crates/mail-daemon/src/server.rs)（`SocketGuard` 退出时自动删除 `.sock` 文件）
 - **异步并发与优雅退出（`Arc::clone`、`tokio::select!`、`CancellationToken`、`TaskTracker`）**：[crates/mail-daemon/src/server.rs](crates/mail-daemon/src/server.rs)（含 `handle_watch` 退出前 `rx.try_recv()` 冲刷防竞态丢事件）
 - **单元测试紧贴源码与 Turbofish 泛型调用**：[crates/mail-core/src/lib.rs](crates/mail-core/src/lib.rs)、[crates/mail-protocol/src/lib.rs](crates/mail-protocol/src/lib.rs)
+- **SQLite WAL + `PRAGMA user_version` 事务迁移 + FTS5 外部内容触发器**：[crates/mail-store/src/migrations.rs](crates/mail-store/src/migrations.rs)
+- **Outbox 幂等发信状态机护栏（`Sent` 后严禁回退 `Sending`）**：[crates/mail-store/src/outbox.rs](crates/mail-store/src/outbox.rs)、[crates/mail-store/src/store.rs](crates/mail-store/src/store.rs)
+- **专用 OS 线程独占 SQLite + `mpsc` 闭包队列 / `oneshot` 桥接异步 Tokio**：[crates/mail-store/src/async_store.rs](crates/mail-store/src/async_store.rs)
 
 ---
 

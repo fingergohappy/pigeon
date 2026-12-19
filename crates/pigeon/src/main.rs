@@ -6,8 +6,9 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use mail_cli::{CliError, ClientCommand};
-use mail_daemon::{DEFAULT_EVENT_BUS_CAPACITY, DaemonConfig};
+use mail_daemon::{DEFAULT_EVENT_BUS_CAPACITY, DaemonConfig, StoreLocation};
 use mail_protocol::default_socket_path;
+use mail_store::default_db_path;
 use serde_json::json;
 use tracing_subscriber::EnvFilter;
 
@@ -41,6 +42,9 @@ enum TopCommand {
         /// 实时事件总线缓冲容量。
         #[arg(long, default_value_t = DEFAULT_EVENT_BUS_CAPACITY)]
         event_bus_capacity: usize,
+        /// 本地 SQLite 数据库路径（也可通过环境变量 `PIGEON_DB` 指定）。
+        #[arg(long, env = "PIGEON_DB")]
+        db: Option<PathBuf>,
     },
     /// 极薄客户端子命令。
     ///
@@ -74,12 +78,16 @@ async fn main() -> ExitCode {
     let json = cli.json;
 
     match cli.command {
-        TopCommand::Daemon { event_bus_capacity } => {
+        TopCommand::Daemon {
+            event_bus_capacity,
+            db,
+        } => {
             // 仅在 daemon 模式下初始化 tracing，让极薄 CLI 启动更快、零额外输出。
             init_tracing();
             let config = DaemonConfig {
                 socket_path,
                 event_bus_capacity,
+                store: StoreLocation::File(db.unwrap_or_else(default_db_path)),
             };
             match mail_daemon::run(config).await {
                 Ok(()) => ExitCode::SUCCESS,
