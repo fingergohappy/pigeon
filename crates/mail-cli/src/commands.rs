@@ -477,6 +477,7 @@ fn build_outgoing(
 }
 
 /// 将单次 RPC 响应打印到 `stdout`（支持纯净 JSON 或简洁人类可读文本）。
+#[allow(clippy::too_many_lines)]
 fn print_response(resp: &Response, json: bool) -> Result<(), CliError> {
     let mut stdout = io::stdout().lock();
     if json {
@@ -567,6 +568,16 @@ fn print_response(resp: &Response, json: bool) -> Result<(), CliError> {
                     item.subject
                 )?;
             }
+        }
+        Response::AccountSaved(acc) => {
+            writeln!(
+                stdout,
+                "account saved: {} ({} <{}>)",
+                acc.id, acc.display_name, acc.email
+            )?;
+        }
+        Response::AccountDeleted { account } => {
+            writeln!(stdout, "account deleted: {account}")?;
         }
         other @ Response::WatchStarted { .. } => {
             let encoded = serde_json::to_string(other).map_err(mail_protocol::CodecError::from)?;

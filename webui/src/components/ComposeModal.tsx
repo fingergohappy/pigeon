@@ -6,6 +6,7 @@ interface Props {
   accounts: AccountSummary[];
   defaultAccountId: string;
   replyTo?: MessageDetail | null;
+  editDraft?: MessageDetail | null;
   onSaveDraft: (accountId: string, payload: DraftPayload) => Promise<void>;
   onSend: (
     accountId: string,
@@ -34,33 +35,44 @@ export function ComposeModal({
   accounts,
   defaultAccountId,
   replyTo,
+  editDraft,
   onSaveDraft,
   onSend,
   onClose,
 }: Props) {
-  const initialTo = replyTo
-    ? replyTo.summary.from.map((a) => a.address).join(', ')
-    : '';
-  const initialSubject = replyTo
-    ? replyTo.summary.subject.toLowerCase().startsWith('re:')
-      ? replyTo.summary.subject
-      : `Re: ${replyTo.summary.subject}`
-    : '';
-  const initialQuote = replyTo?.text_body
-    ? `\n\n> ${replyTo.text_body.trim().replace(/\r?\n/g, '\n> ')}`
-    : '';
-  const refs = replyTo
-    ? [
-        ...replyTo.references,
-        ...(replyTo.summary.message_id ? [replyTo.summary.message_id] : []),
-      ]
-    : [];
+  const initialTo = editDraft
+    ? editDraft.summary.to.map((a) => a.address).join(', ')
+    : replyTo
+      ? replyTo.summary.from.map((a) => a.address).join(', ')
+      : '';
+  const initialCc = editDraft ? editDraft.cc.map((a) => a.address).join(', ') : '';
+  const initialSubject = editDraft
+    ? editDraft.summary.subject
+    : replyTo
+      ? replyTo.summary.subject.toLowerCase().startsWith('re:')
+        ? replyTo.summary.subject
+        : `Re: ${replyTo.summary.subject}`
+      : '';
+  const initialBody = editDraft
+    ? editDraft.text_body ?? ''
+    : replyTo?.text_body
+      ? `\n\n> ${replyTo.text_body.trim().replace(/\r?\n/g, '\n> ')}`
+      : '';
+  const refs = editDraft
+    ? editDraft.references
+    : replyTo
+      ? [
+          ...replyTo.references,
+          ...(replyTo.summary.message_id ? [replyTo.summary.message_id] : []),
+        ]
+      : [];
+  const inReplyTo = editDraft ? editDraft.in_reply_to : replyTo?.summary.message_id ?? null;
 
   const [accountId, setAccountId] = useState(defaultAccountId || accounts[0]?.id || '');
   const [to, setTo] = useState(initialTo);
-  const [cc, setCc] = useState('');
+  const [cc, setCc] = useState(initialCc);
   const [subject, setSubject] = useState(initialSubject);
-  const [textBody, setTextBody] = useState(initialQuote);
+  const [textBody, setTextBody] = useState(initialBody);
   const [busy, setBusy] = useState<'draft' | 'send' | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -83,7 +95,7 @@ export function ComposeModal({
       cc: parseList(cc),
       subject: subject.trim(),
       textBody,
-      inReplyTo: replyTo?.summary.message_id ?? null,
+      inReplyTo,
       references: refs,
     };
   };
@@ -122,13 +134,14 @@ export function ComposeModal({
     }
   };
 
+  const title = editDraft ? '编辑草稿' : replyTo ? '回复邮件' : '新建邮件';
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
       <div className="flex w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl">
         <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
           <div className="text-sm font-medium text-slate-100">
-            {replyTo ? '回复邮件' : '新建邮件'} ·{' '}
-            <span className="font-mono text-xs text-sky-400">{accountId}</span>
+            {title} · <span className="font-mono text-xs text-sky-400">{accountId}</span>
           </div>
           <button
             type="button"

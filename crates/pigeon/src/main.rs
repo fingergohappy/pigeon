@@ -226,6 +226,7 @@ async fn main() -> ExitCode {
                 http_token,
                 external_ui: external_ui.or(parsed.server.external_ui),
                 cors_origins: parsed.server.cors_origins,
+                config_path: Some(config_path),
             };
             match mail_daemon::run(daemon_config).await {
                 Ok(()) => ExitCode::SUCCESS,

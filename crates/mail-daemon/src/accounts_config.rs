@@ -70,6 +70,9 @@ pub struct PigeonConfig {
     /// Daemon 服务端监听配置。
     #[serde(default)]
     pub server: ServerConfig,
+    /// 可选客户端连接配置（原样透传保留，防止热保存账号时丢失 `[client]` 段）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<toml::Value>,
     /// 已配置的邮箱账号列表。
     #[serde(default)]
     pub accounts: Vec<AccountConfig>,
@@ -255,6 +258,70 @@ pub fn parse_config_toml(raw: &str) -> Result<PigeonConfig, MailError> {
         field: "config",
         reason: format!("invalid TOML config: {err}"),
     })
+}
+
+/// 将 [`PigeonConfig`] 原子写回磁盘（临时文件 + rename，避免写一半损坏配置）。
+pub fn save_config_atomic(path: &Path, config: &PigeonConfig) -> Result<(), MailError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| MailError::StorageError {
+            reason: format!("failed to create config dir `{}`: {err}", parent.display()),
+        })?;
+    }
+    let content = toml::to_string_pretty(config)
+        .map_err(|err| MailError::Internal(format!("failed to serialize TOML config: {err}")))?;
+    let tmp_path = path.with_extension("toml.tmp");
+    fs::write(&tmp_path, content).map_err(|err| MailError::StorageError {
+        reason: format!(
+            "failed to write temp config `{}`: {err}",
+            tmp_path.display()
+        ),
+    })?;
+    fs::rename(&tmp_path, path).map_err(|err| MailError::StorageError {
+        reason: format!(
+            "failed to atomically replace config `{}`: {err}",
+            path.display()
+        ),
+    })?;
+    Ok(())
+}
+
+/// 将邮箱凭证以原子替换 + `0600` 权限写入独立受限文件（绝不写进 `config.toml`）。
+pub fn write_secret_file_0600(path: &Path, secret: &str) -> Result<(), MailError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| MailError::StorageError {
+            reason: format!("failed to create secret dir `{}`: {err}", parent.display()),
+        })?;
+    }
+    let tmp_path = path.with_extension("secret.tmp");
+    fs::write(&tmp_path, format!("{}\n", secret.trim())).map_err(|err| {
+        MailError::StorageError {
+            reason: format!(
+                "failed to write temp secret `{}`: {err}",
+                tmp_path.display()
+            ),
+        }
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)).map_err(|err| {
+            MailError::StorageError {
+                reason: format!("failed to chmod 0600 on `{}`: {err}", tmp_path.display()),
+            }
+        })?;
+    }
+    fs::rename(&tmp_path, path).map_err(|err| MailError::StorageError {
+        reason: format!(
+            "failed to atomically replace secret `{}`: {err}",
+            path.display()
+        ),
+    })?;
+    Ok(())
 }
 
 /// 按优先级解析 `HTTP` API Bearer Token：显式参数 → 受限文件（`0600`）→ 环境变量。

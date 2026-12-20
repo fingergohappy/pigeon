@@ -2,7 +2,7 @@
 
 use mail_core::{
     AccountId, AccountSummary, EmailAddress, Folder, FolderPath, IdempotencyKey, MessageDetail,
-    MessageSummary, MessageUid, OutboxId, OutboxStatus, OutgoingMessage,
+    MessageSummary, MessageUid, OutboxId, OutboxStatus, OutgoingMessage, ProtocolKind,
 };
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -165,6 +165,55 @@ pub enum Request {
         /// 返回条数上限。
         limit: u32,
     },
+    /// 新增或更新邮箱账号并热加载其 `AccountActor`（密码写入独立 `0600` 文件）。
+    UpsertAccount {
+        /// 账号唯一标识。
+        id: AccountId,
+        /// 显示名称。
+        display_name: String,
+        /// 邮箱地址。
+        email: EmailAddress,
+        /// 协议类型。
+        protocol: ProtocolKind,
+        /// IMAP 主机名。
+        #[serde(default)]
+        imap_host: Option<String>,
+        /// IMAP 端口。
+        #[serde(default)]
+        imap_port: Option<u16>,
+        /// 是否启用隐式 TLS。
+        #[serde(default)]
+        imap_tls: Option<bool>,
+        /// 可选 IMAP 登录用户名。
+        #[serde(default)]
+        imap_username: Option<String>,
+        /// SMTP 主机名。
+        #[serde(default)]
+        smtp_host: Option<String>,
+        /// SMTP 端口。
+        #[serde(default)]
+        smtp_port: Option<u16>,
+        /// SMTP 安全模式（`implicit_tls` / `start_tls` / `plaintext`）。
+        #[serde(default)]
+        smtp_security: Option<String>,
+        /// 可选 SMTP 登录用户名。
+        #[serde(default)]
+        smtp_username: Option<String>,
+        /// JMAP 服务根地址。
+        #[serde(default)]
+        jmap_server_url: Option<String>,
+        /// 密码 / 应用专用密码 / 授权码 / JMAP Token（更新时省略则保留现有凭证）。
+        #[serde(default)]
+        secret: Option<String>,
+        /// 启动时是否自动同步最近收件箱。
+        #[serde(default)]
+        sync_on_start: Option<bool>,
+    },
+    /// 移除指定邮箱账号并热停止其后台 `AccountActor`。
+    DeleteAccount {
+        /// 目标账号 ID。
+        account: AccountId,
+    },
 }
 
 /// Daemon 返回的强类型业务响应。
@@ -222,4 +271,11 @@ pub enum Response {
     },
     /// Outbox 发信队列列表。
     Outbox(Vec<OutboxItem>),
+    /// 账号已新增或更新并完成热加载。
+    AccountSaved(AccountSummary),
+    /// 账号已移除。
+    AccountDeleted {
+        /// 被移除的账号 ID。
+        account: AccountId,
+    },
 }

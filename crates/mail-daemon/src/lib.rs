@@ -13,7 +13,8 @@ pub mod server;
 pub use accounts_config::{
     AccountConfig, ImapAccountConfig, JmapAccountConfig, PigeonConfig, SecretSourceConfig,
     ServerConfig, ServerTransportMode, SmtpAccountConfig, default_config_path,
-    load_config_or_default, parse_config_toml, resolve_api_token,
+    load_config_or_default, parse_config_toml, resolve_api_token, save_config_atomic,
+    write_secret_file_0600,
 };
 pub use actor::{
     AccountHandle, ActorOptions, ActorRegistry, spawn_account_actor,
@@ -1576,5 +1577,94 @@ var = "PW"
         handle.shutdown();
         handle.wait().await.unwrap();
         let _ = fs::remove_dir_all(&ui_dir);
+    }
+
+    #[tokio::test]
+    async fn hot_upsert_and_delete_account_persists_config_and_0600_secret() {
+        let pid = std::process::id();
+        let cfg_dir = PathBuf::from(format!("/tmp/pigeon-hotacc-t-{pid}"));
+        let _ = fs::remove_dir_all(&cfg_dir);
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.toml");
+        fs::write(
+            &cfg_path,
+            "[server]\nmode = \"local\"\n\n[client]\nmode = \"local\"\n",
+        )
+        .unwrap();
+
+        let sock = temp_socket_path("hot-acc");
+        let cfg = DaemonConfig {
+            config_path: Some(cfg_path.clone()),
+            ..DaemonConfig::in_memory(sock.clone())
+        };
+        let handle = start(cfg).await.unwrap();
+
+        let saved = send_request(
+            &sock,
+            1,
+            Request::UpsertAccount {
+                id: AccountId::new("qq").unwrap(),
+                display_name: "QQ Mail".to_owned(),
+                email: EmailAddress::address_only("alice@qq.com").unwrap(),
+                protocol: ProtocolKind::ImapSmtp,
+                imap_host: Some("imap.qq.com".to_owned()),
+                imap_port: Some(993),
+                imap_tls: Some(true),
+                imap_username: None,
+                smtp_host: Some("smtp.qq.com".to_owned()),
+                smtp_port: Some(465),
+                smtp_security: Some("implicit_tls".to_owned()),
+                smtp_username: None,
+                jmap_server_url: None,
+                secret: Some("super-secret-qq-auth-code".to_owned()),
+                sync_on_start: Some(false),
+            },
+        )
+        .await;
+        assert!(matches!(
+            saved.result,
+            ResponseResult::Ok {
+                data: Response::AccountSaved(_)
+            }
+        ));
+
+        let secret_file = cfg_dir.join("qq.secret");
+        assert!(secret_file.exists());
+        assert_eq!(
+            fs::metadata(&secret_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let cfg_text = fs::read_to_string(&cfg_path).unwrap();
+        assert!(!cfg_text.contains("super-secret-qq-auth-code"));
+        assert!(cfg_text.contains("[client]"));
+        assert!(cfg_text.contains("qq.secret"));
+
+        let del = send_request(
+            &sock,
+            2,
+            Request::DeleteAccount {
+                account: AccountId::new("qq").unwrap(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            del.result,
+            ResponseResult::Ok {
+                data: Response::AccountDeleted { .. }
+            }
+        ));
+        assert!(!secret_file.exists());
+
+        let list = send_request(&sock, 3, Request::ListAccounts).await;
+        assert!(matches!(
+            list.result,
+            ResponseResult::Ok {
+                data: Response::Accounts(ref v)
+            } if v.is_empty()
+        ));
+
+        handle.shutdown();
+        handle.wait().await.unwrap();
+        let _ = fs::remove_dir_all(&cfg_dir);
     }
 }

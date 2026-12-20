@@ -11,6 +11,7 @@ import {
   Mail,
   Paperclip,
   PenSquare,
+  Plus,
   RefreshCw,
   Search,
   Send,
@@ -30,6 +31,7 @@ import {
   subscribeEvents,
   type SseState,
 } from './api';
+import { AccountsModal } from './components/AccountsModal';
 import { ComposeModal, type DraftPayload } from './components/ComposeModal';
 import { ConnectionModal } from './components/ConnectionModal';
 import { MessagePane } from './components/MessagePane';
@@ -113,6 +115,7 @@ export default function App() {
   );
 
   const [showConnModal, setShowConnModal] = useState(false);
+  const [showAccountsModal, setShowAccountsModal] = useState(false);
   const [status, setStatus] = useState<DaemonStatus | null>(null);
   const [sseState, setSseState] = useState<SseState>('closed');
   const [authError, setAuthError] = useState<string | null>(null);
@@ -121,7 +124,7 @@ export default function App() {
   const [activeAccount, setActiveAccount] = useState<string>('');
   const [foldersByAccount, setFoldersByAccount] = useState<Record<string, Folder[]>>({});
   const [activeFolder, setActiveFolder] = useState<string>('INBOX');
-  const [view, setView] = useState<'mail' | 'outbox'>('mail');
+  const [view, setView] = useState<'mail' | 'drafts' | 'outbox'>('mail');
 
   const [messages, setMessages] = useState<AccountMessage[]>([]);
   const [loadingList, setLoadingList] = useState(false);
@@ -141,6 +144,7 @@ export default function App() {
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeAccountId, setComposeAccountId] = useState<string>('');
   const [replyTarget, setReplyTarget] = useState<MessageDetail | null>(null);
+  const [editDraftTarget, setEditDraftTarget] = useState<MessageDetail | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<number | null>(null);
 
@@ -277,8 +281,64 @@ export default function App() {
     }
   }, [activeProfile, outboxPendingOnly, handleApiError]);
 
+  const findDraftsFolder = useCallback(
+    async (accId: string): Promise<string> => {
+      let list = foldersByAccount[accId];
+      if (!list) {
+        try {
+          list = await rpcCall<Folder[]>(activeProfile, 'list_folders', { account: accId });
+          setFoldersByAccount((prev) => ({ ...prev, [accId]: list! }));
+        } catch {
+          return 'Drafts';
+        }
+      }
+      const match =
+        list.find((f) => f.selectable && f.special_use === 'drafts') ??
+        list.find(
+          (f) =>
+            f.selectable &&
+            (/draft/i.test(f.path) || /draft|草稿/i.test(f.name)),
+        );
+      return match?.path ?? 'Drafts';
+    },
+    [activeProfile, foldersByAccount],
+  );
+
+  const loadDrafts = useCallback(async () => {
+    const targets = isUnified
+      ? accounts.map((a) => a.id)
+      : activeAccount
+        ? [activeAccount]
+        : [];
+    if (targets.length === 0) return;
+    setLoadingList(true);
+    try {
+      const settled = await Promise.allSettled(
+        targets.map(async (accId) => {
+          const draftFolder = await findDraftsFolder(accId);
+          const rows = await rpcCall<MessageSummary[]>(activeProfile, 'list_messages', {
+            account: accId,
+            folder: draftFolder,
+            limit: PAGE_SIZE,
+            offset: 0,
+          });
+          return rows.map((r): AccountMessage => ({ ...r, accountId: accId }));
+        }),
+      );
+      const merged: AccountMessage[] = [];
+      for (const res of settled) {
+        if (res.status === 'fulfilled') merged.push(...res.value);
+      }
+      setMessages(sortByDateDesc(merged));
+    } catch (err) {
+      handleApiError(err);
+    } finally {
+      setLoadingList(false);
+    }
+  }, [activeAccount, accounts, isUnified, activeProfile, findDraftsFolder, handleApiError]);
+
   const openMessage = async (summary: AccountMessage) => {
-    setView('mail');
+    if (view === 'outbox') setView('mail');
     setSelectedAccountId(summary.accountId);
     setLoadingDetail(true);
     if (!foldersByAccount[summary.accountId]) {
@@ -313,10 +373,12 @@ export default function App() {
   }, [activeAccount, accounts, foldersByAccount, loadFolders]);
 
   useEffect(() => {
-    if (activeAccount) {
+    if (view === 'drafts') {
+      void loadDrafts();
+    } else if (view === 'mail' && activeAccount) {
       void loadMessages(activeAccount, activeFolder, offset, activeQuery, searchRemote, accounts);
     }
-  }, [activeAccount, activeFolder, offset, activeQuery, searchRemote, accounts, loadMessages]);
+  }, [view, activeAccount, activeFolder, offset, activeQuery, searchRemote, accounts, loadMessages, loadDrafts]);
 
   useEffect(() => {
     if (view === 'outbox') {
@@ -405,6 +467,29 @@ export default function App() {
       message: buildOutgoing(payload),
     });
     showToast(`草稿已保存到 ${res.folder} (UID ${res.uid})`);
+    if (view === 'drafts') void loadDrafts();
+  };
+
+  const handleUpsertAccount = async (params: Record<string, unknown>) => {
+    await rpcCall(activeProfile, 'upsert_account', params);
+    await loadBootstrap();
+    if (typeof params.id === 'string') {
+      void loadFolders(params.id);
+    }
+  };
+
+  const handleDeleteAccount = async (accountId: string) => {
+    await rpcCall(activeProfile, 'delete_account', { account: accountId });
+    setFoldersByAccount((prev) => {
+      const next = { ...prev };
+      delete next[accountId];
+      return next;
+    });
+    if (selectedAccountId === accountId) {
+      setSelectedDetail(null);
+      setSelectedAccountId('');
+    }
+    await loadBootstrap();
   };
 
   const handleSend = async (
@@ -518,6 +603,7 @@ export default function App() {
               disabled={accounts.length === 0}
               onClick={() => {
                 setReplyTarget(null);
+                setEditDraftTarget(null);
                 setComposeAccountId(isUnified ? accounts[0]?.id ?? '' : activeAccount);
                 setComposeOpen(true);
               }}
@@ -528,11 +614,21 @@ export default function App() {
           </div>
 
           <nav className="flex-1 space-y-0.5 overflow-y-auto px-2 pb-3">
-            {accounts.length > 0 && (
-              <div className="mb-2 space-y-0.5">
-                <div className="px-2.5 pb-1 pt-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+            <div className="mb-2 space-y-0.5">
+              <div className="flex items-center justify-between px-2.5 pb-1 pt-1">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
                   邮箱账号
-                </div>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowAccountsModal(true)}
+                  className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium text-sky-400 hover:bg-slate-800"
+                >
+                  <Plus className="h-3 w-3" /> 配置邮箱
+                </button>
+              </div>
+              {accounts.length > 0 && (
+                <>
                 {accounts.length > 1 && (
                   <button
                     type="button"
@@ -584,8 +680,40 @@ export default function App() {
                     </button>
                   );
                 })}
-              </div>
-            )}
+                </>
+              )}
+            </div>
+
+            <div className="my-2 border-t border-slate-800/80" />
+            <button
+              type="button"
+              onClick={() => {
+                setView('drafts');
+                setSelectedDetail(null);
+                setActiveQuery('');
+                setSearchInput('');
+              }}
+              className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
+                view === 'drafts'
+                  ? 'bg-amber-500/15 font-medium text-amber-300'
+                  : 'text-slate-300 hover:bg-slate-800/70'
+              }`}
+            >
+              <FileEdit className="h-4 w-4 shrink-0" />
+              <span>草稿箱</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setView('outbox')}
+              className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
+                view === 'outbox'
+                  ? 'bg-sky-500/15 font-medium text-sky-300'
+                  : 'text-slate-300 hover:bg-slate-800/70'
+              }`}
+            >
+              <Send className="h-4 w-4 shrink-0" />
+              <span>Outbox 队列</span>
+            </button>
 
             {!isUnified && activeFolders.length > 0 && (
               <>
@@ -622,26 +750,28 @@ export default function App() {
                   })}
               </>
             )}
-
-            <div className="my-2 border-t border-slate-800/80" />
-            <button
-              type="button"
-              onClick={() => setView('outbox')}
-              className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
-                view === 'outbox'
-                  ? 'bg-sky-500/15 font-medium text-sky-300'
-                  : 'text-slate-300 hover:bg-slate-800/70'
-              }`}
-            >
-              <Send className="h-4 w-4 shrink-0" />
-              <span>Outbox 队列</span>
-            </button>
           </nav>
         </aside>
 
-        {/* 中栏：搜索与邮件列表 */}
-        {view === 'mail' && (
+        {/* 中栏：搜索与邮件列表 / 草稿列表 */}
+        {(view === 'mail' || view === 'drafts') && (
           <section className="flex w-80 shrink-0 flex-col border-r border-slate-800/90 bg-slate-950/60 lg:w-96">
+            {view === 'drafts' ? (
+              <div className="flex items-center justify-between border-b border-slate-800/90 px-3.5 py-3">
+                <div className="flex items-center gap-2 text-xs font-semibold text-amber-300">
+                  <FileEdit className="h-3.5 w-3.5" />
+                  <span>草稿箱（{messages.length}）</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void loadDrafts()}
+                  className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                  title="刷新草稿"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${loadingList ? 'animate-spin' : ''}`} />
+                </button>
+              </div>
+            ) : (
             <div className="space-y-2 border-b border-slate-800/90 p-3">
               <form onSubmit={handleSearchSubmit} className="relative flex items-center">
                 <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-slate-500" />
@@ -704,12 +834,15 @@ export default function App() {
                 </div>
               </div>
             </div>
+            )}
 
             <div className="flex-1 divide-y divide-slate-800/60 overflow-y-auto">
               {loadingList && messages.length === 0 ? (
                 <div className="p-6 text-center text-xs text-slate-500">加载中...</div>
               ) : messages.length === 0 ? (
-                <div className="p-6 text-center text-xs text-slate-500">没有匹配的邮件</div>
+                <div className="p-6 text-center text-xs text-slate-500">
+                  {view === 'drafts' ? '当前没有草稿' : '没有匹配的邮件'}
+                </div>
               ) : (
                 messages.map((m) => {
                   const seen = isSeen(m.flags);
@@ -728,13 +861,23 @@ export default function App() {
                     >
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex min-w-0 items-center gap-2">
-                          {!seen && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-400" />}
+                          {view === 'drafts' ? (
+                            <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300 ring-1 ring-amber-500/30">
+                              草稿
+                            </span>
+                          ) : (
+                            !seen && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-400" />
+                          )}
                           <span
                             className={`truncate text-xs ${
-                              seen ? 'text-slate-300' : 'font-semibold text-slate-100'
+                              seen && view !== 'drafts'
+                                ? 'text-slate-300'
+                                : 'font-semibold text-slate-100'
                             }`}
                           >
-                            {formatShortAddress(m.from[0])}
+                            {view === 'drafts'
+                              ? `收件人: ${m.to[0] ? formatShortAddress(m.to[0]) : '（未填）'}`
+                              : formatShortAddress(m.from[0])}
                           </span>
                           {isUnified && (
                             <span className="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[9px] text-sky-300">
@@ -808,9 +951,24 @@ export default function App() {
               detail={selectedDetail}
               loading={loadingDetail}
               folders={selectedFolders}
+              isDraft={
+                view === 'drafts' ||
+                Boolean(selectedDetail?.summary.flags.includes('draft')) ||
+                Boolean(
+                  selectedFolders.find((f) => f.path === selectedDetail?.summary.folder)
+                    ?.special_use === 'drafts',
+                )
+              }
               onReply={(accId, detail) => {
                 setComposeAccountId(accId);
+                setEditDraftTarget(null);
                 setReplyTarget(detail);
+                setComposeOpen(true);
+              }}
+              onEditDraft={(accId, detail) => {
+                setComposeAccountId(accId);
+                setReplyTarget(null);
+                setEditDraftTarget(detail);
                 setComposeOpen(true);
               }}
               onMove={handleMove}
@@ -838,11 +996,22 @@ export default function App() {
         />
       )}
 
+      {showAccountsModal && (
+        <AccountsModal
+          accounts={accounts}
+          statuses={status?.accounts ?? []}
+          onUpsert={handleUpsertAccount}
+          onDelete={handleDeleteAccount}
+          onClose={() => setShowAccountsModal(false)}
+        />
+      )}
+
       {composeOpen && (
         <ComposeModal
           accounts={accounts}
           defaultAccountId={composeAccountId || accounts[0]?.id || ''}
           replyTo={replyTarget}
+          editDraft={editDraftTarget}
           onSaveDraft={handleSaveDraft}
           onSend={handleSend}
           onClose={() => setComposeOpen(false)}

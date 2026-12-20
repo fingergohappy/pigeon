@@ -122,6 +122,7 @@
 | **M8 全邮箱远程搜索与中文分词** | ✅ `m8` | 全协议远程搜索（IMAP `UID SEARCH` / Gmail `X-GM-RAW` / Gmail API / `JMAP` / `Graph`）、SQLite `FTS5` 升级 `trigram` + 1–2 字 `LIKE` 兜底、可选 `sync_on_start = false` 零启动缓存开关 | SQLite v2 迁移重建索引、IMAP `X-GM-RAW` / `LITERAL+`、`All Mail` 自动发现 | `mail-store/src/migrations.rs` → `mail-imap/src/client.rs` → `mail-daemon/src/actor.rs` |
 | **M9 本机 / 远程 HTTP 双栈传输** | ✅ `m9` | `[server]` 支持 `mode = "local" | "http" | "both"`（`POST /rpc` + `SSE /events` + `GET /healthz` + 常量时间 Bearer Token 鉴权），`[client]` 支持 `mode = "local" | "http"` 全 CLI 命令透明切换 | 纯 Tokio `HTTP/1.1` + `SSE`、非回环强鉴权护栏、CLI 传输抽象 | `mail-daemon/src/http_server.rs` → `mail-cli/src/config.rs` → `mail-cli/src/client.rs` |
 | **M10 Mihomo 式外置 WebUI** | ✅ `m10` | `external_ui` 静态托管（`/ui/` + 路径穿越防护 + SPA fallback）、`CORS` 预检、`SSE ?token=` 鉴权、独立 Vite + React 19 + Tailwind CSS v4 外置 `webui/` SPA（多节点切换 / 三栏收发 / 双模搜索 / Outbox 监控） | `fs::canonicalize` 沙箱、零前端依赖污染后端、`base: './'` | `mail-daemon/src/http_server.rs` → `webui/src/App.tsx` |
+| **M11 WebUI 热配邮箱与草稿箱** | ✅ `m11` | `UpsertAccount` / `DeleteAccount` 热加载 RPC（`0600` 独立凭证文件 + 保留 `[server]`/`[client]`）、WebUI `DOMPurify` 安全渲染 + 隐私图片拦截 + 全部收件箱 + 邮箱配置弹窗（含预设）+ 独立草稿箱与继续编辑发送 | `RwLock` 热注册 `ActorRegistry`/`SenderRegistry`、SQLite 级联清理、`DOMPurify` | `mail-daemon/src/server.rs` → `webui/src/components/AccountsModal.tsx` |
 
 ---
 

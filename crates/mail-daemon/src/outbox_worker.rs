@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use mail_core::{AccountId, MailError, MailSender, OutgoingMessage};
@@ -58,23 +58,42 @@ pub struct AccountSenderEntry {
     pub rate_limit: Duration,
 }
 
-/// 所有账号发信器的只读注册表。
+/// 所有账号发信器的线程安全注册表（支持运行期热增删）。
 #[derive(Clone, Default)]
 pub struct SenderRegistry {
-    senders: HashMap<AccountId, AccountSenderEntry>,
+    senders: Arc<RwLock<HashMap<AccountId, AccountSenderEntry>>>,
 }
 
 impl SenderRegistry {
     /// 根据映射构建发送器注册表。
     #[must_use]
     pub fn new(senders: HashMap<AccountId, AccountSenderEntry>) -> Self {
-        Self { senders }
+        Self {
+            senders: Arc::new(RwLock::new(senders)),
+        }
     }
 
-    /// 查找指定账号的发送器配置。
+    /// 查找指定账号的发送器配置（返回克隆，绝不跨 `.await` 持锁）。
     #[must_use]
-    pub fn get(&self, account: &AccountId) -> Option<&AccountSenderEntry> {
-        self.senders.get(account)
+    pub fn get(&self, account: &AccountId) -> Option<AccountSenderEntry> {
+        self.senders
+            .read()
+            .ok()
+            .and_then(|g| g.get(account).cloned())
+    }
+
+    /// 新增或替换指定账号的发信器。
+    pub fn insert(&self, account: AccountId, entry: AccountSenderEntry) {
+        if let Ok(mut g) = self.senders.write() {
+            g.insert(account, entry);
+        }
+    }
+
+    /// 移除指定账号的发信器。
+    pub fn remove(&self, account: &AccountId) {
+        if let Ok(mut g) = self.senders.write() {
+            g.remove(account);
+        }
     }
 }
 

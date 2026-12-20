@@ -6,7 +6,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use mail_core::{AccountId, MailError, ProtocolKind, SecretStore, SecretValue};
@@ -20,7 +20,7 @@ use mail_protocol::{
     OutboxItem, PROTOCOL_VERSION, Request, RequestEnvelope, Response, ResponseEnvelope, RpcError,
     decode_line, encode_line,
 };
-use mail_smtp::{SmtpAuthMethod, SmtpSender};
+use mail_smtp::{SmtpAuthMethod, SmtpSecurity, SmtpSender};
 use mail_store::AsyncMailStore;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -31,7 +31,10 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, info, warn};
 
-use crate::accounts_config::{AccountConfig, SecretSourceConfig, ServerTransportMode};
+use crate::accounts_config::{
+    AccountConfig, ImapAccountConfig, JmapAccountConfig, SecretSourceConfig, ServerTransportMode,
+    SmtpAccountConfig, load_config_or_default, save_config_atomic, write_secret_file_0600,
+};
 use crate::actor::{ActorOptions, ActorRegistry, spawn_account_actor_with_options};
 use crate::config::{DEFAULT_HTTP_LISTEN, DaemonConfig, StoreLocation};
 use crate::event_bus::EventBus;
@@ -67,7 +70,7 @@ impl Drop for SocketGuard {
     }
 }
 
-/// 服务端共享只读状态（全部字段天然无锁或内部异步同步）。
+/// 服务端共享状态（只读字段直接访问，可变热更新字段通过短期 `RwLock` 保护且不跨 `.await`）。
 pub(crate) struct ServerState {
     pub(crate) pid: u32,
     pub(crate) started_at: Instant,
@@ -75,6 +78,10 @@ pub(crate) struct ServerState {
     pub(crate) event_bus: EventBus,
     pub(crate) store: AsyncMailStore,
     pub(crate) actors: ActorRegistry,
+    pub(crate) senders: SenderRegistry,
+    pub(crate) tracker: TaskTracker,
+    pub(crate) config_path: Option<PathBuf>,
+    pub(crate) account_configs: Arc<RwLock<HashMap<AccountId, AccountConfig>>>,
     pub(crate) outbox_notify: Arc<Notify>,
     pub(crate) shutdown: CancellationToken,
 }
@@ -534,7 +541,7 @@ async fn start_inner(
     let outbox_notify = spawn_outbox_worker(
         store.clone(),
         actors.clone(),
-        senders,
+        senders.clone(),
         event_bus.clone(),
         shutdown.clone(),
         &tracker,
@@ -547,6 +554,12 @@ async fn start_inner(
     } else {
         String::new()
     };
+    let account_map: HashMap<AccountId, AccountConfig> = config
+        .accounts
+        .iter()
+        .cloned()
+        .map(|a| (a.id.clone(), a))
+        .collect();
 
     let state = Arc::new(ServerState {
         pid,
@@ -555,6 +568,10 @@ async fn start_inner(
         event_bus: event_bus.clone(),
         store: store.clone(),
         actors,
+        senders,
+        tracker: tracker.clone(),
+        config_path: config.config_path.clone(),
+        account_configs: Arc::new(RwLock::new(account_map)),
         outbox_notify,
         shutdown: shutdown.clone(),
     });
@@ -985,6 +1002,8 @@ pub(crate) async fn dispatch_request(
             .list_outbox(pending_only, limit)
             .await
             .map(|rows| Response::Outbox(rows.into_iter().map(record_to_outbox_item).collect())),
+        req @ Request::UpsertAccount { .. } => handle_upsert_account(req, state).await,
+        Request::DeleteAccount { account } => handle_delete_account(account, state).await,
         unimplemented => {
             let method = request_name(&unimplemented);
             Err(MailError::Internal(format!(
@@ -1155,7 +1174,221 @@ const fn request_name(req: &Request) -> &'static str {
         Request::MoveMessage { .. } => "move_message",
         Request::SearchMessages { .. } => "search_messages",
         Request::ListOutbox { .. } => "list_outbox",
+        Request::UpsertAccount { .. } => "upsert_account",
+        Request::DeleteAccount { .. } => "delete_account",
     }
+}
+
+/// 热新增或更新账号：校验参数、以 `0600` 写入凭证、原子更新 `config.toml` 并重启对应 `AccountActor`。
+#[allow(clippy::too_many_lines)]
+async fn handle_upsert_account(req: Request, state: &ServerState) -> Result<Response, MailError> {
+    let Request::UpsertAccount {
+        id,
+        display_name,
+        email,
+        protocol,
+        imap_host,
+        imap_port,
+        imap_tls,
+        imap_username,
+        smtp_host,
+        smtp_port,
+        smtp_security,
+        smtp_username,
+        jmap_server_url,
+        secret,
+        sync_on_start,
+    } = req
+    else {
+        return Err(MailError::Internal("expected UpsertAccount".to_owned()));
+    };
+
+    let existing = state
+        .account_configs
+        .read()
+        .ok()
+        .and_then(|g| g.get(&id).cloned());
+
+    let secret_source =
+        match secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw_secret) => {
+                let dir = state
+                    .config_path
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map_or_else(|| PathBuf::from("/tmp"), Path::to_path_buf);
+                let secret_path = dir.join(format!("{id}.secret"));
+                write_secret_file_0600(&secret_path, raw_secret)?;
+                SecretSourceConfig::File { path: secret_path }
+            }
+            None => existing.as_ref().map(|a| a.secret.clone()).ok_or_else(|| {
+                MailError::InvalidInput {
+                    field: "secret",
+                    reason: "secret is required when adding a new account".to_owned(),
+                }
+            })?,
+        };
+
+    let imap = imap_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(|host| ImapAccountConfig {
+            host: host.to_owned(),
+            port: imap_port.unwrap_or(993),
+            username: imap_username.filter(|u| !u.trim().is_empty()),
+            tls: imap_tls.unwrap_or(true),
+            connect_timeout_secs: 15,
+        });
+
+    let smtp = match smtp_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    {
+        Some(host) => {
+            let security = match smtp_security
+                .as_deref()
+                .unwrap_or("implicit_tls")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "implicit_tls" => SmtpSecurity::ImplicitTls,
+                "start_tls" | "starttls" => SmtpSecurity::StartTls,
+                "plaintext" => SmtpSecurity::Plaintext,
+                other => {
+                    return Err(MailError::InvalidInput {
+                        field: "smtp_security",
+                        reason: format!("unsupported smtp_security `{other}`"),
+                    });
+                }
+            };
+            Some(SmtpAccountConfig {
+                host: host.to_owned(),
+                port: smtp_port.unwrap_or(match security {
+                    SmtpSecurity::StartTls => 587,
+                    SmtpSecurity::ImplicitTls => 465,
+                    SmtpSecurity::Plaintext => 25,
+                }),
+                username: smtp_username.filter(|u| !u.trim().is_empty()),
+                security,
+                rate_limit_ms: 1000,
+                connect_timeout_secs: 15,
+            })
+        }
+        None => None,
+    };
+
+    let jmap = jmap_server_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(|url| JmapAccountConfig {
+            server_url: url.to_owned(),
+        });
+
+    let acc = AccountConfig {
+        id: id.clone(),
+        display_name: if display_name.trim().is_empty() {
+            id.as_str().to_owned()
+        } else {
+            display_name.trim().to_owned()
+        },
+        email,
+        protocol,
+        imap,
+        smtp,
+        jmap,
+        sync_on_start: sync_on_start.unwrap_or(true),
+        secret: secret_source,
+    };
+
+    // 校验协议必填参数后再落盘，防止写入半残配置。
+    let summary = acc.to_summary();
+    let secret_store = MultiBackendSecretStore::from_accounts(std::slice::from_ref(&acc));
+    let mut temp_handles = HashMap::new();
+    let mut temp_senders = HashMap::new();
+    let child_cancel = state.shutdown.child_token();
+
+    state.store.upsert_account(summary.clone()).await?;
+    let outcome = start_account_backend(
+        &acc,
+        &secret_store,
+        &state.store,
+        &state.event_bus,
+        &child_cancel,
+        &state.tracker,
+        &mut temp_handles,
+        &mut temp_senders,
+    )
+    .await;
+
+    if let Err(err) = outcome {
+        child_cancel.cancel();
+        state.actors.set_offline_error(AccountRuntimeStatus {
+            account: id.clone(),
+            state: AccountConnectionState::Error,
+            last_error: Some(err.to_string()),
+        });
+        return Err(err);
+    }
+
+    if let Some((_k, handle)) = temp_handles.into_iter().next() {
+        state.actors.upsert(&id, handle, child_cancel);
+    }
+    if let Some((_k, entry)) = temp_senders.into_iter().next() {
+        state.senders.insert(id.clone(), entry);
+    } else {
+        state.senders.remove(&id);
+    }
+    if let Ok(mut g) = state.account_configs.write() {
+        g.insert(id, acc);
+    }
+    persist_accounts_to_config(state)?;
+    Ok(Response::AccountSaved(summary))
+}
+
+/// 热移除账号：停止后台 Actor、清理 SQLite 缓存与凭证文件并持久化 `config.toml`。
+async fn handle_delete_account(
+    account: AccountId,
+    state: &ServerState,
+) -> Result<Response, MailError> {
+    state.actors.remove(&account);
+    state.senders.remove(&account);
+    let removed_cfg = state
+        .account_configs
+        .write()
+        .ok()
+        .and_then(|mut g| g.remove(&account));
+    let _ = state.store.delete_account(account.clone()).await?;
+
+    if let Some(cfg) = removed_cfg
+        && let SecretSourceConfig::File { path } = cfg.secret
+        && path.exists()
+    {
+        let _ = fs::remove_file(path);
+    }
+    persist_accounts_to_config(state)?;
+    Ok(Response::AccountDeleted { account })
+}
+
+/// 原子写回 `config.toml`（仅替换 `accounts` 列表，原样保留 `[server]` 与 `[client]`）。
+fn persist_accounts_to_config(state: &ServerState) -> Result<(), MailError> {
+    let Some(path) = state.config_path.as_deref() else {
+        return Ok(());
+    };
+    let mut cfg = load_config_or_default(path)?;
+    let mut accounts: Vec<AccountConfig> = state
+        .account_configs
+        .read()
+        .map_err(|_| MailError::Internal("account_configs lock poisoned".to_owned()))?
+        .values()
+        .cloned()
+        .collect();
+    accounts.sort_by(|a, b| a.id.cmp(&b.id));
+    cfg.accounts = accounts;
+    save_config_atomic(path, &cfg)
 }
 
 /// 将存储层的 [`mail_store::OutboxRecord`] 转为 IPC 返回的 [`OutboxItem`]。

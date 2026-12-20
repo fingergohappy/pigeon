@@ -117,6 +117,15 @@ impl MailStore {
         collect_decoded_rows(rows, "list_accounts")
     }
 
+    /// 删除指定账号及其级联的文件夹、游标、邮件缓存、FTS5 索引与 Outbox 记录。
+    pub fn delete_account(&self, id: &AccountId) -> Result<bool, MailError> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM accounts WHERE id = ?1", params![id.as_str()])
+            .map_err(|err| storage_err("delete_account", err))?;
+        Ok(affected > 0)
+    }
+
     /// 新增或更新指定账号下的文件夹元信息。
     pub fn upsert_folder(&self, account_id: &AccountId, folder: &Folder) -> Result<(), MailError> {
         let special_use = folder

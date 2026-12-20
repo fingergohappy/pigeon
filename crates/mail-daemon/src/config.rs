@@ -44,6 +44,8 @@ pub struct DaemonConfig {
     pub external_ui: Option<PathBuf>,
     /// 允许跨域访问的 Origin 列表（留空默认 `*`）。
     pub cors_origins: Vec<String>,
+    /// 可选 TOML 配置文件路径（用于 `WebUI` 热增删账号时原子持久化）。
+    pub config_path: Option<PathBuf>,
 }
 
 impl DaemonConfig {
@@ -60,6 +62,7 @@ impl DaemonConfig {
             http_token: None,
             external_ui: None,
             cors_origins: Vec::new(),
+            config_path: None,
         }
     }
 
@@ -76,6 +79,7 @@ impl DaemonConfig {
             http_token: None,
             external_ui: None,
             cors_origins: Vec::new(),
+            config_path: None,
         }
     }
 
@@ -92,6 +96,7 @@ impl DaemonConfig {
             http_token: token,
             external_ui: None,
             cors_origins: Vec::new(),
+            config_path: None,
         }
     }
 
@@ -112,6 +117,7 @@ impl DaemonConfig {
             http_token: token,
             external_ui: None,
             cors_origins: Vec::new(),
+            config_path: None,
         }
     }
 }

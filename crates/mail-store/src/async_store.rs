@@ -85,6 +85,11 @@ impl AsyncMailStore {
         self.call(|store| store.list_accounts()).await
     }
 
+    /// 删除指定账号及其级联缓存数据。
+    pub async fn delete_account(&self, id: AccountId) -> Result<bool, MailError> {
+        self.call(move |store| store.delete_account(&id)).await
+    }
+
     /// 新增或更新文件夹元信息。
     pub async fn upsert_folder(
         &self,

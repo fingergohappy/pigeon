@@ -3,6 +3,7 @@ import {
   ChevronDown,
   ChevronRight,
   Code2,
+  FileEdit,
   FileText,
   FolderInput,
   MailOpen,
@@ -28,7 +29,9 @@ interface Props {
   detail: MessageDetail | null;
   loading: boolean;
   folders: Folder[];
+  isDraft?: boolean;
   onReply: (accountId: string, detail: MessageDetail) => void;
+  onEditDraft?: (accountId: string, detail: MessageDetail) => void;
   onMove: (accountId: string, detail: MessageDetail, targetFolder: string) => Promise<void>;
 }
 
@@ -94,7 +97,16 @@ function QuoteBlock({ lines }: { lines: string[] }) {
   );
 }
 
-export function MessagePane({ accountId, detail, loading, folders, onReply, onMove }: Props) {
+export function MessagePane({
+  accountId,
+  detail,
+  loading,
+  folders,
+  isDraft = false,
+  onReply,
+  onEditDraft,
+  onMove,
+}: Props) {
   const [viewMode, setViewMode] = useState<'html' | 'text'>('html');
   const [moving, setMoving] = useState(false);
   const [allowedImageKey, setAllowedImageKey] = useState<string | null>(null);
@@ -153,6 +165,15 @@ export function MessagePane({ accountId, detail, loading, folders, onReply, onMo
             {detail.summary.subject || '（无主题）'}
           </h2>
           <div className="flex shrink-0 items-center gap-2">
+            {isDraft && onEditDraft && (
+              <button
+                type="button"
+                onClick={() => onEditDraft(accountId, detail)}
+                className="flex items-center gap-1.5 rounded-lg bg-amber-500/20 px-3 py-1.5 text-xs font-medium text-amber-200 ring-1 ring-amber-500/40 hover:bg-amber-500/30"
+              >
+                <FileEdit className="h-3.5 w-3.5" /> 继续编辑 / 发送
+              </button>
+            )}
             <button
               type="button"
               onClick={() => onReply(accountId, detail)}

@@ -8,6 +8,7 @@
 //! - 实时状态快照通过 `tokio::sync::watch` 无锁发布，供 `pigeon status` 瞬间读取。
 
 use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use mail_core::{
@@ -238,11 +239,16 @@ impl AccountHandle {
     }
 }
 
-/// 账号 Actor 注册表（只读字典，供 RPC Router 按 `AccountId` 零锁分发）。
+#[derive(Debug, Default)]
+struct RegistryInner {
+    handles: HashMap<AccountId, (AccountHandle, Option<CancellationToken>)>,
+    offline_errors: HashMap<AccountId, AccountRuntimeStatus>,
+}
+
+/// 账号 Actor 注册表（支持运行期热注册、替换与移除，绝不跨 `.await` 持锁）。
 #[derive(Debug, Clone, Default)]
 pub struct ActorRegistry {
-    handles: HashMap<AccountId, AccountHandle>,
-    offline_errors: Vec<AccountRuntimeStatus>,
+    inner: Arc<RwLock<RegistryInner>>,
 }
 
 impl ActorRegistry {
@@ -252,23 +258,67 @@ impl ActorRegistry {
         handles: HashMap<AccountId, AccountHandle>,
         offline_errors: Vec<AccountRuntimeStatus>,
     ) -> Self {
+        let mut inner = RegistryInner::default();
+        for (id, handle) in handles {
+            inner.handles.insert(id, (handle, None));
+        }
+        for err in offline_errors {
+            inner.offline_errors.insert(err.account.clone(), err);
+        }
         Self {
-            handles,
-            offline_errors,
+            inner: Arc::new(RwLock::new(inner)),
         }
     }
 
-    /// 按账号 ID 查找活跃 Actor 句柄。
+    /// 按账号 ID 查找活跃 Actor 句柄（返回克隆，立即释放读锁）。
     #[must_use]
-    pub fn get(&self, account: &AccountId) -> Option<&AccountHandle> {
-        self.handles.get(account)
+    pub fn get(&self, account: &AccountId) -> Option<AccountHandle> {
+        self.inner
+            .read()
+            .ok()
+            .and_then(|g| g.handles.get(account).map(|(h, _)| h.clone()))
+    }
+
+    /// 热新增或替换账号 Actor，若已有旧 Actor 则取消其子令牌。
+    pub fn upsert(&self, id: &AccountId, handle: AccountHandle, cancel: CancellationToken) {
+        if let Ok(mut g) = self.inner.write() {
+            if let Some((_old, Some(old_cancel))) =
+                g.handles.insert(id.clone(), (handle, Some(cancel)))
+            {
+                old_cancel.cancel();
+            }
+            g.offline_errors.remove(id);
+        }
+    }
+
+    /// 记录离线异常账号状态（热加载失败时更新）。
+    pub fn set_offline_error(&self, status: AccountRuntimeStatus) {
+        if let Ok(mut g) = self.inner.write() {
+            if let Some((_old, Some(old_cancel))) = g.handles.remove(&status.account) {
+                old_cancel.cancel();
+            }
+            g.offline_errors.insert(status.account.clone(), status);
+        }
+    }
+
+    /// 热移除账号并取消其后台 Actor。
+    pub fn remove(&self, id: &AccountId) {
+        if let Ok(mut g) = self.inner.write() {
+            if let Some((_old, Some(old_cancel))) = g.handles.remove(id) {
+                old_cancel.cancel();
+            }
+            g.offline_errors.remove(id);
+        }
     }
 
     /// 汇总全部账号（在线 Actor + 离线异常账号）的运行时状态快照。
     #[must_use]
     pub fn statuses(&self) -> Vec<AccountRuntimeStatus> {
-        let mut out: Vec<_> = self.handles.values().map(AccountHandle::status).collect();
-        out.extend(self.offline_errors.iter().cloned());
+        let Ok(g) = self.inner.read() else {
+            return Vec::new();
+        };
+        let mut out: Vec<_> = g.handles.values().map(|(h, _)| h.status()).collect();
+        out.extend(g.offline_errors.values().cloned());
         out.sort_by(|a, b| a.account.cmp(&b.account));
         out
     }
