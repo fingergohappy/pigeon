@@ -6,7 +6,10 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use mail_cli::{CliError, ClientCommand};
-use mail_daemon::{DEFAULT_EVENT_BUS_CAPACITY, DaemonConfig, StoreLocation};
+use mail_daemon::{
+    DEFAULT_EVENT_BUS_CAPACITY, DaemonConfig, StoreLocation, default_config_path,
+    load_config_or_default,
+};
 use mail_protocol::default_socket_path;
 use mail_store::default_db_path;
 use serde_json::json;
@@ -45,6 +48,9 @@ enum TopCommand {
         /// 本地 SQLite 数据库路径（也可通过环境变量 `PIGEON_DB` 指定）。
         #[arg(long, env = "PIGEON_DB")]
         db: Option<PathBuf>,
+        /// TOML 账号配置文件路径（也可通过环境变量 `PIGEON_CONFIG` 指定）。
+        #[arg(long, env = "PIGEON_CONFIG")]
+        config: Option<PathBuf>,
     },
     /// 极薄客户端子命令。
     ///
@@ -81,15 +87,25 @@ async fn main() -> ExitCode {
         TopCommand::Daemon {
             event_bus_capacity,
             db,
+            config,
         } => {
             // 仅在 daemon 模式下初始化 tracing，让极薄 CLI 启动更快、零额外输出。
             init_tracing();
-            let config = DaemonConfig {
+            let config_path = config.unwrap_or_else(default_config_path);
+            let parsed = match load_config_or_default(&config_path) {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    emit_daemon_error(&err, json);
+                    return ExitCode::from(err.exit_code());
+                }
+            };
+            let daemon_config = DaemonConfig {
                 socket_path,
                 event_bus_capacity,
                 store: StoreLocation::File(db.unwrap_or_else(default_db_path)),
+                accounts: parsed.accounts,
             };
-            match mail_daemon::run(config).await {
+            match mail_daemon::run(daemon_config).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     emit_daemon_error(&err, json);

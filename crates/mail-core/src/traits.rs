@@ -10,13 +10,17 @@ use crate::model::{Folder, MessageDetail, MessageSummary, OutgoingMessage};
 ///
 /// 采用 Rust 原生 RPITIT（Return Position `impl Trait` in Trait）实现零成本抽象，
 /// 无需引入 `async-trait` 宏与额外的堆分配（`Box<dyn Future>`）。
+///
+/// 方法统一接收 `&mut self`：在 Actor-per-Account 模型下，每个账号的连接由
+/// 唯一的 `AccountActor` 独占持有，编译期即可保证无锁独占，无需把 IMAP `Session`
+/// 塞进 `Arc<Mutex<...>>`。
 pub trait MailBackend: Send {
     /// 列出账号下的所有文件夹及 `SPECIAL-USE` 元信息。
-    fn list_folders(&self) -> impl Future<Output = Result<Vec<Folder>, MailError>> + Send;
+    fn list_folders(&mut self) -> impl Future<Output = Result<Vec<Folder>, MailError>> + Send;
 
     /// 获取指定文件夹下的邮件摘要列表。
     fn fetch_summaries(
-        &self,
+        &mut self,
         folder: &FolderPath,
         limit: u32,
         offset: u32,
@@ -24,21 +28,23 @@ pub trait MailBackend: Send {
 
     /// 读取单封邮件完整详情。
     fn fetch_message(
-        &self,
+        &mut self,
         folder: &FolderPath,
         uid: MessageUid,
     ) -> impl Future<Output = Result<MessageDetail, MailError>> + Send;
 
     /// 原位写入标准草稿（例如 IMAP `APPEND` 携带 `\Draft \Seen` 标记）。
+    ///
+    /// 返回 `(实际写入的目录, 新草稿 UID)`，便于回传 RFC 6154 自动发现的草稿箱路径。
     fn save_draft(
-        &self,
+        &mut self,
         folder: Option<&FolderPath>,
         message: &OutgoingMessage,
-    ) -> impl Future<Output = Result<MessageUid, MailError>> + Send;
+    ) -> impl Future<Output = Result<(FolderPath, MessageUid), MailError>> + Send;
 
     /// 将指定邮件从源目录移动到目标目录。
     fn move_message(
-        &self,
+        &mut self,
         from: &FolderPath,
         uid: MessageUid,
         to: &FolderPath,

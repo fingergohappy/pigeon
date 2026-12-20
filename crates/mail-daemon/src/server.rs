@@ -1,5 +1,6 @@
 //! Unix Domain Socket IPC 服务端与生命周期管理。
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -7,10 +8,12 @@ use std::process;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mail_core::{AccountId, MailError};
+use mail_core::{AccountId, MailError, ProtocolKind, SecretStore};
+use mail_imap::ImapBackend;
 use mail_protocol::{
-    CodecError, DaemonStatus, Event, EventEnvelope, PROTOCOL_VERSION, Request, RequestEnvelope,
-    Response, ResponseEnvelope, RpcError, decode_line, encode_line,
+    AccountConnectionState, AccountRuntimeStatus, CodecError, DaemonStatus, Event, EventEnvelope,
+    PROTOCOL_VERSION, Request, RequestEnvelope, Response, ResponseEnvelope, RpcError, decode_line,
+    encode_line,
 };
 use mail_store::AsyncMailStore;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -21,8 +24,10 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, info, warn};
 
+use crate::actor::{ActorRegistry, spawn_account_actor};
 use crate::config::{DaemonConfig, StoreLocation};
 use crate::event_bus::EventBus;
+use crate::secret_store::MultiBackendSecretStore;
 
 /// 优雅退出时等待在途连接排空的超时时间。
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -59,6 +64,7 @@ struct ServerState {
     socket_path: String,
     event_bus: EventBus,
     store: AsyncMailStore,
+    actors: ActorRegistry,
     shutdown: CancellationToken,
 }
 
@@ -112,33 +118,110 @@ impl DaemonHandle {
     }
 }
 
-/// 绑定 Unix Domain Socket 并立即在后台启动 accept 循环。
+/// 绑定 Unix Domain Socket 并根据配置拉起所有 `AccountActor`。
 ///
-/// 返回前已完成 Socket 权限设置（`0600`）并发布了 `Event::DaemonReady`。
+/// 返回前已完成数据库打开、Socket 权限设置（`0600`）并发布了 `Event::DaemonReady`。
 pub async fn start(config: DaemonConfig) -> Result<DaemonHandle, MailError> {
-    // 第 1 步：打开 SQLite 存储（在专用 OS 线程独占连接，避免阻塞 Tokio 线程）。
-    let store = match config.store {
-        StoreLocation::File(path) => AsyncMailStore::open(path).await?,
+    let store = match &config.store {
+        StoreLocation::File(path) => AsyncMailStore::open(path.clone()).await?,
         StoreLocation::Memory => AsyncMailStore::open_in_memory().await?,
     };
-    // 第 2 步：建好父目录，并检查是否已有存活 Daemon 占用（若只是死文件则先删掉）。
+    let event_bus = EventBus::new(config.event_bus_capacity);
+    let shutdown = CancellationToken::new();
+    let tracker = TaskTracker::new();
+
+    // 根据 TOML 配置构建跨平台 SecretStore 并拉起对应账号 Actor。
+    let secret_store = MultiBackendSecretStore::from_accounts(&config.accounts);
+    let mut handles = HashMap::new();
+    let mut offline_errors = Vec::new();
+
+    for acc in &config.accounts {
+        store.upsert_account(acc.to_summary()).await?;
+        if acc.protocol != ProtocolKind::ImapSmtp {
+            offline_errors.push(AccountRuntimeStatus {
+                account: acc.id.clone(),
+                state: AccountConnectionState::Error,
+                last_error: Some(format!("protocol {:?} not implemented yet", acc.protocol)),
+            });
+            continue;
+        }
+        match secret_store.get_secret(&acc.id) {
+            Ok(Some(secret)) => {
+                let backend = ImapBackend::new(acc.id.clone(), acc.to_imap_config(), secret);
+                let handle = spawn_account_actor(
+                    acc.id.clone(),
+                    backend,
+                    store.clone(),
+                    event_bus.clone(),
+                    shutdown.clone(),
+                    &tracker,
+                );
+                handles.insert(acc.id.clone(), handle);
+            }
+            Ok(None) => {
+                warn!(account = %acc.id, "secret missing; account stays offline");
+                offline_errors.push(AccountRuntimeStatus {
+                    account: acc.id.clone(),
+                    state: AccountConnectionState::Error,
+                    last_error: Some("secret not found".to_owned()),
+                });
+            }
+            Err(err) => {
+                warn!(account = %acc.id, error = %err, "failed to load secret; account stays offline");
+                offline_errors.push(AccountRuntimeStatus {
+                    account: acc.id.clone(),
+                    state: AccountConnectionState::Error,
+                    last_error: Some(err.to_string()),
+                });
+            }
+        }
+    }
+
+    let actors = ActorRegistry::new(handles, offline_errors);
+    start_inner(config, store, event_bus, shutdown, tracker, actors).await
+}
+
+/// 允许集成测试注入自定义的 `AccountHandle`（如内存 `FakeMailBackend`），跳过真实网络。
+pub async fn start_with_registry<F>(
+    config: DaemonConfig,
+    build_actors: F,
+) -> Result<DaemonHandle, MailError>
+where
+    F: FnOnce(&AsyncMailStore, &EventBus, &CancellationToken, &TaskTracker) -> ActorRegistry,
+{
+    let store = match &config.store {
+        StoreLocation::File(path) => AsyncMailStore::open(path.clone()).await?,
+        StoreLocation::Memory => AsyncMailStore::open_in_memory().await?,
+    };
+    let event_bus = EventBus::new(config.event_bus_capacity);
+    let shutdown = CancellationToken::new();
+    let tracker = TaskTracker::new();
+    let actors = build_actors(&store, &event_bus, &shutdown, &tracker);
+    start_inner(config, store, event_bus, shutdown, tracker, actors).await
+}
+
+/// 完成 Socket 准备、共享状态组装与后台 `accept_loop` 启动。
+async fn start_inner(
+    config: DaemonConfig,
+    store: AsyncMailStore,
+    event_bus: EventBus,
+    shutdown: CancellationToken,
+    tracker: TaskTracker,
+    actors: ActorRegistry,
+) -> Result<DaemonHandle, MailError> {
     prepare_socket_path(&config.socket_path).await?;
-    // 第 3 步：真正向操作系统申请绑定 Unix Domain Socket 文件。
     let listener = UnixListener::bind(&config.socket_path).map_err(|err| {
         MailError::Internal(format!(
             "failed to bind socket `{}`: {err}",
             config.socket_path.display()
         ))
     })?;
-    // 第 4 步：立刻把 Socket 权限收紧到 0600（仅当前用户可读写），防止同机其他账号连入。
     restrict_socket_permissions(&config.socket_path)?;
 
     let pid = process::id();
-    let event_bus = EventBus::new(config.event_bus_capacity);
-    let shutdown = CancellationToken::new();
     let socket_path_str = config.socket_path.display().to_string();
 
-    // 第 5 步：把只读/内部同步的共享状态装进 `Arc`（原子引用计数指针），
+    // 把只读/内部同步的共享状态装进 `Arc`（原子引用计数指针），
     // 这样后面每个客户端连接协程都能零拷贝共享同一份状态，无需 `Mutex`。
     let state = Arc::new(ServerState {
         pid,
@@ -146,6 +229,7 @@ pub async fn start(config: DaemonConfig) -> Result<DaemonHandle, MailError> {
         socket_path: socket_path_str,
         event_bus: event_bus.clone(),
         store: store.clone(),
+        actors,
         shutdown: shutdown.clone(),
     });
 
@@ -158,8 +242,7 @@ pub async fn start(config: DaemonConfig) -> Result<DaemonHandle, MailError> {
         "pigeon daemon listening"
     );
 
-    // 第 6 步：用 `tokio::spawn` 把 accept 循环丢到后台异步执行，函数立刻返回句柄。
-    let accept_task = tokio::spawn(accept_loop(listener, state, guard));
+    let accept_task = tokio::spawn(accept_loop(listener, state, guard, tracker));
     Ok(DaemonHandle {
         socket_path: config.socket_path,
         event_bus,
@@ -270,12 +353,14 @@ async fn wait_for_termination_signal() {
 
 /// 主监听循环：不断接收新客户端连接，并为每条连接派发独立异步任务。
 ///
-/// 参数 `_guard` 虽然函数体里没显式使用，但它的所有权被移动到这里，
-/// 只要循环结束退出，Rust 就会自动 Drop `_guard` 删除 `.sock` 文件。
-async fn accept_loop(listener: UnixListener, state: Arc<ServerState>, _guard: SocketGuard) {
-    // `TaskTracker` 用来登记所有正在跑的连接任务，方便退出时统一等待它们收尾。
-    let tracker = TaskTracker::new();
-
+/// 参数 `_guard` 的所有权被移动到这里，循环退出时自动 Drop 删除 `.sock` 文件；
+/// `tracker` 同时跟踪所有客户端连接与 `AccountActor` 任务，确保统一优雅排空。
+async fn accept_loop(
+    listener: UnixListener,
+    state: Arc<ServerState>,
+    _guard: SocketGuard,
+    tracker: TaskTracker,
+) {
     loop {
         tokio::select! {
             () = state.shutdown.cancelled() => {
@@ -389,6 +474,7 @@ async fn handle_connection(stream: UnixStream, state: Arc<ServerState>) -> io::R
 }
 
 /// 分发单次请求-响应类 RPC 命令，统一返回 [`ResponseEnvelope`]。
+#[allow(clippy::too_many_lines)]
 async fn dispatch_request(req_id: u64, request: Request, state: &ServerState) -> ResponseEnvelope {
     let result = match request {
         Request::Ping => Ok(Response::Pong {
@@ -399,33 +485,89 @@ async fn dispatch_request(req_id: u64, request: Request, state: &ServerState) ->
             pid: state.pid,
             uptime_secs: state.started_at.elapsed().as_secs(),
             socket_path: state.socket_path.clone(),
-            accounts: Vec::new(),
+            accounts: state.actors.statuses(),
         })),
         Request::ListAccounts => state.store.list_accounts().await.map(Response::Accounts),
-        Request::ListFolders { account } => state
-            .store
-            .list_folders(account)
-            .await
-            .map(Response::Folders),
+        Request::ListFolders { account } => match state.actors.get(&account) {
+            // 有在线 Actor 时走远端同步并自动回写 SQLite 缓存；否则回退查本地缓存。
+            Some(actor) => actor.list_folders().await.map(Response::Folders),
+            None => state
+                .store
+                .list_folders(account)
+                .await
+                .map(Response::Folders),
+        },
         Request::ListMessages {
             account,
             folder,
             limit,
             offset,
-        } => state
-            .store
-            .list_messages(account, folder, limit, offset)
-            .await
-            .map(Response::Messages),
+        } => match state.actors.get(&account) {
+            Some(actor) => actor
+                .list_messages(folder, limit, offset)
+                .await
+                .map(Response::Messages),
+            None => state
+                .store
+                .list_messages(account, folder, limit, offset)
+                .await
+                .map(Response::Messages),
+        },
         Request::ReadMessage {
             account,
             folder,
             uid,
-        } => match state.store.get_message(account, folder.clone(), uid).await {
-            Ok(Some(detail)) => Ok(Response::Message(Box::new(detail))),
-            Ok(None) => Err(MailError::MessageNotFound { folder, uid }),
-            Err(err) => Err(err),
+        } => match state.actors.get(&account) {
+            Some(actor) => actor
+                .read_message(folder, uid)
+                .await
+                .map(|detail| Response::Message(Box::new(detail))),
+            None => match state.store.get_message(account, folder.clone(), uid).await {
+                Ok(Some(detail)) => Ok(Response::Message(Box::new(detail))),
+                Ok(None) => Err(MailError::MessageNotFound { folder, uid }),
+                Err(err) => Err(err),
+            },
         },
+        Request::SaveDraft {
+            account,
+            folder,
+            message,
+        } => {
+            let actor = state
+                .actors
+                .get(&account)
+                .ok_or(MailError::AccountNotFound(account));
+            match actor {
+                Ok(handle) => {
+                    handle
+                        .save_draft(folder, *message)
+                        .await
+                        .map(|(saved_folder, uid)| Response::DraftSaved {
+                            folder: saved_folder,
+                            uid,
+                        })
+                }
+                Err(err) => Err(err),
+            }
+        }
+        Request::MoveMessage {
+            account,
+            from,
+            uid,
+            to,
+        } => {
+            let actor = state
+                .actors
+                .get(&account)
+                .ok_or(MailError::AccountNotFound(account));
+            match actor {
+                Ok(handle) => handle
+                    .move_message(from.clone(), uid, to.clone())
+                    .await
+                    .map(|new_uid| Response::MessageMoved { from, to, new_uid }),
+                Err(err) => Err(err),
+            }
+        }
         Request::SendMessage {
             account,
             idempotency_key,

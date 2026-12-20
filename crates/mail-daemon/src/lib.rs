@@ -1,12 +1,21 @@
 //! Pigeon 常驻守护进程引擎（library crate）。
 
+pub mod accounts_config;
+pub mod actor;
 pub mod config;
 pub mod event_bus;
+pub mod secret_store;
 pub mod server;
 
+pub use accounts_config::{
+    AccountConfig, ImapAccountConfig, PigeonConfig, SecretSourceConfig, default_config_path,
+    load_config_or_default, parse_config_toml,
+};
+pub use actor::{AccountHandle, ActorRegistry, spawn_account_actor};
 pub use config::{DEFAULT_EVENT_BUS_CAPACITY, DaemonConfig, StoreLocation};
 pub use event_bus::EventBus;
-pub use server::{DaemonHandle, run, start};
+pub use secret_store::MultiBackendSecretStore;
+pub use server::{DaemonHandle, run, start, start_with_registry};
 
 #[cfg(test)]
 mod tests {
@@ -345,6 +354,294 @@ mod tests {
 
         let ev = rx.recv().await.unwrap();
         assert!(matches!(ev.event, Event::OutboxUpdated { outbox_id, .. } if outbox_id == id1));
+
+        handle.shutdown();
+        handle.wait().await.unwrap();
+    }
+
+    #[test]
+    fn toml_config_and_secret_store_enforce_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use mail_core::SecretStore;
+
+        let raw_toml = r#"
+[[accounts]]
+id = "work"
+display_name = "Work Mail"
+email = { name = "Alice", address = "alice@example.com" }
+
+[accounts.imap]
+host = "imap.example.com"
+
+[accounts.secret]
+kind = "env"
+var = "PIGEON_TEST_UNUSED_VAR"
+"#;
+        let parsed = parse_config_toml(raw_toml).unwrap();
+        assert_eq!(parsed.accounts.len(), 1);
+        assert_eq!(parsed.accounts[0].imap.port, 993);
+        assert!(parsed.accounts[0].imap.tls);
+
+        let pid = std::process::id();
+        let secret_file = PathBuf::from(format!("/tmp/pigeon-secret-t-{pid}.txt"));
+        fs::write(&secret_file, "app-password-123\n").unwrap();
+
+        let make_store = |source: SecretSourceConfig| {
+            let mut acc = parsed.accounts[0].clone();
+            acc.secret = source;
+            MultiBackendSecretStore::from_accounts(&[acc])
+        };
+        let acc_id = AccountId::new("work").unwrap();
+
+        // 0644 过宽权限必须被拒绝
+        fs::set_permissions(&secret_file, fs::Permissions::from_mode(0o644)).unwrap();
+        let insecure_store = make_store(SecretSourceConfig::File {
+            path: secret_file.clone(),
+        });
+        assert!(matches!(
+            insecure_store.get_secret(&acc_id),
+            Err(MailError::AuthFailed { .. })
+        ));
+
+        // 0600 权限允许读取并自动裁掉尾部换行
+        fs::set_permissions(&secret_file, fs::Permissions::from_mode(0o600)).unwrap();
+        let ok_secret = insecure_store.get_secret(&acc_id).unwrap().unwrap();
+        assert_eq!(ok_secret.expose(), "app-password-123");
+        let _ = fs::remove_file(&secret_file);
+
+        // Command 来源（不经 shell）应能正常读取 stdout
+        let cmd_store = make_store(SecretSourceConfig::Command {
+            program: "/bin/echo".to_owned(),
+            args: vec!["cmd-secret-xyz".to_owned()],
+        });
+        assert_eq!(
+            cmd_store.get_secret(&acc_id).unwrap().unwrap().expose(),
+            "cmd-secret-xyz"
+        );
+    }
+
+    struct FakeMailBackend {
+        folders: Vec<Folder>,
+        message: MessageDetail,
+    }
+
+    impl mail_core::MailBackend for FakeMailBackend {
+        fn list_folders(
+            &mut self,
+        ) -> impl std::future::Future<Output = Result<Vec<Folder>, MailError>> + Send {
+            std::future::ready(Ok(self.folders.clone()))
+        }
+
+        fn fetch_summaries(
+            &mut self,
+            _folder: &FolderPath,
+            _limit: u32,
+            _offset: u32,
+        ) -> impl std::future::Future<Output = Result<Vec<MessageSummary>, MailError>> + Send
+        {
+            std::future::ready(Ok(vec![self.message.summary.clone()]))
+        }
+
+        fn fetch_message(
+            &mut self,
+            _folder: &FolderPath,
+            _uid: MessageUid,
+        ) -> impl std::future::Future<Output = Result<MessageDetail, MailError>> + Send {
+            std::future::ready(Ok(self.message.clone()))
+        }
+
+        fn save_draft(
+            &mut self,
+            folder: Option<&FolderPath>,
+            _message: &OutgoingMessage,
+        ) -> impl std::future::Future<Output = Result<(FolderPath, MessageUid), MailError>> + Send
+        {
+            let target = folder
+                .cloned()
+                .unwrap_or_else(|| FolderPath::new("Drafts").unwrap());
+            std::future::ready(Ok((target, MessageUid::new(42).unwrap())))
+        }
+
+        fn move_message(
+            &mut self,
+            _from: &FolderPath,
+            _uid: MessageUid,
+            _to: &FolderPath,
+        ) -> impl std::future::Future<Output = Result<Option<MessageUid>, MailError>> + Send
+        {
+            std::future::ready(Ok(Some(MessageUid::new(77).unwrap())))
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn account_actor_handles_folders_messages_draft_and_move_via_ipc() {
+        let sock = temp_socket_path("actor");
+        let acc_id = AccountId::new("work").unwrap();
+        let inbox = Folder {
+            path: FolderPath::new("INBOX").unwrap(),
+            name: "INBOX".to_owned(),
+            special_use: Some(SpecialUse::Inbox),
+            delimiter: Some('/'),
+            selectable: true,
+            unread_count: Some(1),
+            total_count: Some(1),
+        };
+        let msg = MessageDetail {
+            summary: MessageSummary {
+                folder: inbox.path.clone(),
+                uid: MessageUid::new(1).unwrap(),
+                message_id: Some(MessageId::new("<fake-1@example.com>").unwrap()),
+                subject: "Actor Mail".to_owned(),
+                from: vec![EmailAddress::address_only("bob@example.com").unwrap()],
+                to: vec![EmailAddress::address_only("alice@example.com").unwrap()],
+                date: None,
+                flags: vec![],
+                has_attachments: false,
+                size_bytes: 64,
+                preview: Some("hello actor".to_owned()),
+            },
+            cc: vec![],
+            in_reply_to: None,
+            references: vec![],
+            text_body: Some("hello actor".to_owned()),
+            html_body: None,
+            attachments: vec![],
+        };
+
+        let acc_id_clone = acc_id.clone();
+        let inbox_clone = inbox.clone();
+        let msg_clone = msg.clone();
+        let handle = start_with_registry(
+            DaemonConfig::in_memory(sock.clone()),
+            move |store, bus, shutdown, tracker| {
+                let mut handles = std::collections::HashMap::new();
+                let backend = FakeMailBackend {
+                    folders: vec![inbox_clone],
+                    message: msg_clone,
+                };
+                let actor_handle = spawn_account_actor(
+                    acc_id_clone.clone(),
+                    backend,
+                    store.clone(),
+                    bus.clone(),
+                    shutdown.clone(),
+                    tracker,
+                );
+                handles.insert(acc_id_clone, actor_handle);
+                ActorRegistry::new(handles, Vec::new())
+            },
+        )
+        .await
+        .unwrap();
+
+        handle
+            .store()
+            .upsert_account(AccountSummary {
+                id: acc_id.clone(),
+                display_name: "Work".to_owned(),
+                email: EmailAddress::address_only("alice@example.com").unwrap(),
+                protocol: ProtocolKind::ImapSmtp,
+            })
+            .await
+            .unwrap();
+
+        // 1. ListFolders 走 Actor 并同步落盘 SQLite
+        let folders_resp = send_request(
+            &sock,
+            1,
+            Request::ListFolders {
+                account: acc_id.clone(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            folders_resp.result,
+            ResponseResult::Ok {
+                data: Response::Folders(ref list)
+            } if list.len() == 1
+        ));
+
+        // 2. ReadMessage 走 Actor 并自动缓存进 SQLite
+        let read_resp = send_request(
+            &sock,
+            2,
+            Request::ReadMessage {
+                account: acc_id.clone(),
+                folder: inbox.path.clone(),
+                uid: MessageUid::new(1).unwrap(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            read_resp.result,
+            ResponseResult::Ok {
+                data: Response::Message(ref d)
+            } if d.summary.subject == "Actor Mail"
+        ));
+        assert!(
+            handle
+                .store()
+                .get_message(
+                    acc_id.clone(),
+                    inbox.path.clone(),
+                    MessageUid::new(1).unwrap()
+                )
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // 3. SaveDraft 返回实际写入目录 Drafts 与 UID 42
+        let draft = OutgoingMessage {
+            from: None,
+            to: vec![EmailAddress::address_only("carol@example.com").unwrap()],
+            cc: vec![],
+            bcc: vec![],
+            subject: "Draft Test".to_owned(),
+            text_body: Some("wip".to_owned()),
+            html_body: None,
+            in_reply_to: None,
+            references: vec![],
+            attachments: vec![],
+            save_to: None,
+        };
+        let draft_resp = send_request(
+            &sock,
+            3,
+            Request::SaveDraft {
+                account: acc_id.clone(),
+                folder: None,
+                message: Box::new(draft),
+            },
+        )
+        .await;
+        assert!(matches!(
+            draft_resp.result,
+            ResponseResult::Ok {
+                data: Response::DraftSaved { ref folder, uid }
+            } if folder.as_str() == "Drafts" && uid.get() == 42
+        ));
+
+        // 4. MoveMessage 返回远端新 UID 77
+        let move_resp = send_request(
+            &sock,
+            4,
+            Request::MoveMessage {
+                account: acc_id,
+                from: inbox.path,
+                uid: MessageUid::new(1).unwrap(),
+                to: FolderPath::new("Archive").unwrap(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            move_resp.result,
+            ResponseResult::Ok {
+                data: Response::MessageMoved { new_uid: Some(u), .. }
+            } if u.get() == 77
+        ));
 
         handle.shutdown();
         handle.wait().await.unwrap();

@@ -1,0 +1,168 @@
+//! TOML 账号配置文件解析与默认路径定位（适配 Linux XDG 与 macOS）。
+//!
+//! 配置文件中**严禁写入明文密码**，只声明凭证来源（环境变量、受限 `0600` 文件或外部命令），
+//! 方便无头 Linux 服务器直接配合 `systemd` / `pass` / `systemd-creds` 部署。
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use mail_core::{AccountId, AccountSummary, EmailAddress, MailError, ProtocolKind};
+use mail_imap::{ImapConfig, ImapSecurity};
+use serde::{Deserialize, Serialize};
+
+/// 解析默认的 TOML 配置文件路径。
+///
+/// 优先级：`PIGEON_CONFIG` → `$XDG_CONFIG_HOME/pigeon/config.toml` → `$HOME/.pigeon/config.toml`。
+#[must_use]
+pub fn default_config_path() -> PathBuf {
+    if let Some(explicit) = env::var_os("PIGEON_CONFIG").filter(|v| !v.is_empty()) {
+        return PathBuf::from(explicit);
+    }
+    if let Some(cfg_home) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(cfg_home).join("pigeon").join("config.toml");
+    }
+    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join(".pigeon").join("config.toml");
+    }
+    PathBuf::from("/etc/pigeon/config.toml")
+}
+
+/// 顶层 TOML 配置。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PigeonConfig {
+    /// 已配置的邮箱账号列表。
+    #[serde(default)]
+    pub accounts: Vec<AccountConfig>,
+}
+
+/// 单个邮箱账号配置。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountConfig {
+    /// 账号唯一标识（复用 `mail-core::AccountId` 校验）。
+    pub id: AccountId,
+    /// 显示名（如 `"Work"` / `"个人邮箱"`）。
+    pub display_name: String,
+    /// 默认邮箱地址（复用 `EmailAddress` 防 CRLF 注入）。
+    pub email: EmailAddress,
+    /// 协议类型（当前 M3 优先支持 `imap_smtp`）。
+    #[serde(default = "default_protocol")]
+    pub protocol: ProtocolKind,
+    /// IMAP 服务器连接参数。
+    pub imap: ImapAccountConfig,
+    /// 跨平台凭证来源描述（无明文密码）。
+    pub secret: SecretSourceConfig,
+}
+
+impl AccountConfig {
+    /// 转为不含凭证的账号摘要，供写入 SQLite 与返回 CLI。
+    #[must_use]
+    pub fn to_summary(&self) -> AccountSummary {
+        AccountSummary {
+            id: self.id.clone(),
+            display_name: self.display_name.clone(),
+            email: self.email.clone(),
+            protocol: self.protocol,
+        }
+    }
+
+    /// 转为 `mail-imap` 所需的 [`ImapConfig`]。
+    #[must_use]
+    pub fn to_imap_config(&self) -> ImapConfig {
+        let username = self
+            .imap
+            .username
+            .clone()
+            .unwrap_or_else(|| self.email.address().to_owned());
+        ImapConfig {
+            host: self.imap.host.clone(),
+            port: self.imap.port,
+            username,
+            email: self.email.clone(),
+            security: if self.imap.tls {
+                ImapSecurity::Tls
+            } else {
+                ImapSecurity::Plaintext
+            },
+            connect_timeout_secs: self.imap.connect_timeout_secs,
+        }
+    }
+}
+
+/// TOML 中的 IMAP 连接参数。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImapAccountConfig {
+    /// IMAP 服务器主机名。
+    pub host: String,
+    /// 端口（默认 `993` 隐式 TLS）。
+    #[serde(default = "default_imap_port")]
+    pub port: u16,
+    /// 可选登录用户名；省略时默认取账号 `email`。
+    pub username: Option<String>,
+    /// 是否启用隐式 TLS（默认 `true`）。
+    #[serde(default = "default_true")]
+    pub tls: bool,
+    /// 连接超时秒数（默认 `15`）。
+    #[serde(default = "default_connect_timeout")]
+    pub connect_timeout_secs: u64,
+}
+
+/// 跨平台凭证来源配置（专为无头 Linux 服务器与桌面环境统一设计）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SecretSourceConfig {
+    /// 从环境变量读取（如 `PIGEON_WORK_PASSWORD`）。
+    Env {
+        /// 环境变量名。
+        var: String,
+    },
+    /// 从受限文件读取（Unix 下强制要求权限为 `0600` 或更严）。
+    File {
+        /// 凭证文件路径。
+        path: PathBuf,
+    },
+    /// 直接执行外部命令并读取其 `stdout`（不经 shell，防命令注入；如 `pass` / `systemd-creds`）。
+    Command {
+        /// 可执行程序名或绝对路径。
+        program: String,
+        /// 参数列表。
+        #[serde(default)]
+        args: Vec<String>,
+    },
+}
+
+/// 读取并解析 TOML 配置文件；若文件不存在则返回空配置（不阻断 Daemon 启动）。
+pub fn load_config_or_default(path: &Path) -> Result<PigeonConfig, MailError> {
+    if !path.exists() {
+        return Ok(PigeonConfig::default());
+    }
+    let content = fs::read_to_string(path).map_err(|err| MailError::InvalidInput {
+        field: "config",
+        reason: format!("failed to read config `{}`: {err}", path.display()),
+    })?;
+    parse_config_toml(&content)
+}
+
+/// 从 TOML 字符串解析配置（便于单元测试直接验证校验逻辑）。
+pub fn parse_config_toml(raw: &str) -> Result<PigeonConfig, MailError> {
+    toml::from_str(raw).map_err(|err| MailError::InvalidInput {
+        field: "config",
+        reason: format!("invalid TOML config: {err}"),
+    })
+}
+
+const fn default_protocol() -> ProtocolKind {
+    ProtocolKind::ImapSmtp
+}
+
+const fn default_imap_port() -> u16 {
+    993
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_connect_timeout() -> u64 {
+    15
+}

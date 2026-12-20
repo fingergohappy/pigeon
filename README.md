@@ -71,7 +71,7 @@
 | `crates/mail-cli` | ✅ M1 | 极薄 CLI 客户端（library，编译期零依赖 `mail-daemon`，支持 JSON 输出与 `watch --json`） | `clap` (derive), `serde_json` |
 | `crates/pigeon` | ✅ M1 | 单二进制入口：串联 `pigeon daemon` 与 `pigeon <cmd>`，保持 CLI 与 Daemon 编译期隔离 | `mail-cli`, `mail-daemon` |
 | `crates/mail-store` | ✅ M2 | 本地缓存与持久化：SQLite (WAL + FTS5 全文检索)、Schema 迁移、同步游标（`UIDVALIDITY`/`UIDNEXT`/`MODSEQ`）、Outbox 状态机与专用 DB 线程 | `rusqlite` (`bundled`), `tokio` (`mpsc`/`oneshot`) |
-| `crates/mail-imap` | ⬜ M3 | 全异步 IMAP 客户端、RFC 6154 `SPECIAL-USE`、原位 `\Draft \Seen` 写入；M5 接入 `IMAP IDLE` 与 `CONDSTORE` | `async-imap`, `rustls`, `mail-parser` |
+| `crates/mail-imap` | ✅ M3 | 全异步 IMAP 客户端（纯 `rustls` + `ring`）、RFC 6154 `SPECIAL-USE`、原位 `\Draft \Seen` 写入、MIME 构造与解析；M5 接入 `IMAP IDLE` 与 `CONDSTORE` | `async-imap`, `rustls`, `mail-parser` |
 | `crates/mail-smtp` | ⬜ M4 | 全异步 SMTP 传输、完整 MIME / 附件 / 线程头构造 | `lettre`, `rustls` |
 | `crates/mail-jmap` | ⬜ M6 | JMAP (RFC 8620/8621) 原生异步实现（后续扩展） | `reqwest` (`rustls`) / SSE EventSource |
 
@@ -109,7 +109,7 @@
 | **M0 环境与骨架** | ✅ `m0` | 外接 SSD Rust 工具链 + Cargo Workspace + `mail-core` / `mail-protocol` | Workspace 依赖治理、Newtype、`enum` 建模、`thiserror`、`serde` | `error.rs` → `model.rs` → `ids.rs` → `messages.rs` → `mail-protocol/src/lib.rs`（测试） |
 | **M1 常驻通讯** | ✅ `m1` | `mail-daemon` + `mail-cli` + 单二进制 `pigeon`（`ping`/`status`/`watch`/`shutdown`）+ 优雅退出 | `tokio`、`select!`、`Arc`、`broadcast`、`CancellationToken`、`Drop` RAII、`clap` | `pigeon/src/main.rs` → `commands.rs` → `client.rs` → `event_bus.rs` → `server.rs` |
 | **M2 本地存储与全文检索** | ✅ `m2` | `mail-store`：SQLite WAL + FTS5 全文搜索 + Schema 迁移 + 同步游标与 Outbox 状态表 + 接入 Daemon | `rusqlite` 事务、**异步 Tokio 桥接同步 SQLite（专用线程 + `mpsc`/`oneshot`）** | `migrations.rs` → `outbox.rs` → `store.rs` → `async_store.rs` |
-| **M3 账号配置与 IMAP 收信** | ⬜ `m3` | TOML 配置 + 跨平台 `SecretStore`（Keyring / `0600` 文件 / 环境变量 / `password_cmd`）+ `AccountActor` + `mail-imap`（RFC 6154、目录/列表/正文、移动、原位 `\Draft \Seen` 草稿） | Actor 并发模型（`mpsc` + `oneshot`）、`rustls`、`mail-parser` MIME 解析 | 待 M3 完成后补齐 |
+| **M3 账号配置与 IMAP 收信** | ✅ `m3` | TOML 配置 + 跨平台 `SecretStore`（`env` / `0600` 文件 / `command`）+ `AccountActor` + `mail-imap`（RFC 6154、目录/列表/正文、移动、原位 `\Draft \Seen` 草稿）+ CLI 全命令 | Actor 并发模型（`mpsc` + `oneshot` + `watch`）、`&mut self` 无锁独占连接、`rustls`、`mail-parser` MIME 解析 | `accounts_config.rs` → `secret_store.rs` → `actor.rs` → `mail-imap/src/draft.rs` → `mail-imap/src/client.rs` |
 | **M4 SMTP 发信与幂等队列** | ⬜ `m4` | `mail-smtp`（`lettre` MIME/附件/线程头 `In-Reply-To`/`References`）+ Outbox Worker 幂等执行 + `--save-to` + 群发限速断点续发 | 后台 Worker 调度、幂等状态机流转、退避重试 | 待 M4 完成后补齐 |
 | **M5 实时推送与断线自愈** | ⬜ `m5` | `IMAP IDLE` 接通 `EventBus`（`watch --json` 推送真实新邮件）+ 心跳防半开假死 + 断线重连与 `UIDVALIDITY`/`CONDSTORE` 对账 | 复杂 `tokio::select!` 状态机、长连接自愈 | 待 M5 完成后补齐 |
 | **M6 多协议扩展与 Linux 发布** | ⬜ `m6` | JMAP / OAuth2（Gmail & Outlook）+ `systemd` unit 部署示例 + Release LTO 优化与 Linux 交叉编译发布 | 零成本多后端抽象（`MailBackend`）、打包优化 | 待 M6 完成后补齐 |
@@ -135,6 +135,9 @@
 - **SQLite WAL + `PRAGMA user_version` 事务迁移 + FTS5 外部内容触发器**：[crates/mail-store/src/migrations.rs](crates/mail-store/src/migrations.rs)
 - **Outbox 幂等发信状态机护栏（`Sent` 后严禁回退 `Sending`）**：[crates/mail-store/src/outbox.rs](crates/mail-store/src/outbox.rs)、[crates/mail-store/src/store.rs](crates/mail-store/src/store.rs)
 - **专用 OS 线程独占 SQLite + `mpsc` 闭包队列 / `oneshot` 桥接异步 Tokio**：[crates/mail-store/src/async_store.rs](crates/mail-store/src/async_store.rs)
+- **Actor-per-Account（`mpsc` + `oneshot` + `watch` 零锁状态快照 + `&mut self` 独占连接）**：[crates/mail-daemon/src/actor.rs](crates/mail-daemon/src/actor.rs)、[crates/mail-core/src/traits.rs](crates/mail-core/src/traits.rs)
+- **跨平台无头 Linux 凭证隔离（`0600` 文件权限校验 + 无 shell 外部命令）**：[crates/mail-daemon/src/secret_store.rs](crates/mail-daemon/src/secret_store.rs)、[crates/mail-daemon/src/accounts_config.rs](crates/mail-daemon/src/accounts_config.rs)
+- **纯 `rustls` 异步 IMAP、RFC 6154 目录发现与标准 MIME 草稿构造**：[crates/mail-imap/src/client.rs](crates/mail-imap/src/client.rs)、[crates/mail-imap/src/special_use.rs](crates/mail-imap/src/special_use.rs)、[crates/mail-imap/src/draft.rs](crates/mail-imap/src/draft.rs)
 
 ---
 
@@ -157,6 +160,38 @@ cargo run --bin pigeon -- --socket /tmp/pigeon-dev.sock --json shutdown
 ```
 
 > Daemon 未启动时执行客户端命令，会返回语义化退出码 `6`（`DAEMON_UNAVAILABLE`）。
+
+### TOML 账号配置最小示例（无明文密码）
+
+默认路径：`$PIGEON_CONFIG` → `$XDG_CONFIG_HOME/pigeon/config.toml` → `~/.pigeon/config.toml`。
+
+```toml
+[[accounts]]
+id = "work"
+display_name = "Work Mail"
+email = { name = "Alice", address = "alice@example.com" }
+
+[accounts.imap]
+host = "imap.example.com"
+port = 993
+tls = true
+
+# 支持三种无头 Linux 友好来源：env / file (强制 0600) / command (不经 shell)
+[accounts.secret]
+kind = "file"
+path = "/home/finger/.config/pigeon/work.secret"
+```
+
+```zsh
+# 启动带配置的 Daemon 并操作邮箱
+cargo run --bin pigeon -- daemon --config ~/.config/pigeon/config.toml
+cargo run --bin pigeon -- --json accounts
+cargo run --bin pigeon -- --json folders --account work
+cargo run --bin pigeon -- --json list --account work --folder INBOX --limit 20
+cargo run --bin pigeon -- --json read --account work --folder INBOX 1
+cargo run --bin pigeon -- --json draft --account work --to bob@example.com --subject "Hello" --body "Draft body"
+cargo run --bin pigeon -- --json move --account work --from INBOX --to Archive 1
+```
 
 ---
 

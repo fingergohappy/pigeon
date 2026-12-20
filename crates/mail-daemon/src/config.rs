@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use mail_protocol::default_socket_path;
 use mail_store::default_db_path;
 
+use crate::accounts_config::AccountConfig;
+
 /// 默认事件总线缓冲容量。
 pub const DEFAULT_EVENT_BUS_CAPACITY: usize = 256;
 
@@ -26,16 +28,19 @@ pub struct DaemonConfig {
     pub event_bus_capacity: usize,
     /// 本地 SQLite 数据库位置。
     pub store: StoreLocation,
+    /// 已加载的邮箱账号配置（不含明文密码）。
+    pub accounts: Vec<AccountConfig>,
 }
 
 impl DaemonConfig {
-    /// 使用指定 Socket 路径构造配置，数据库与缓冲容量取默认值。
+    /// 使用指定 Socket 路径构造配置，数据库与缓冲容量取默认值，账号为空。
     #[must_use]
     pub fn with_socket_path(socket_path: PathBuf) -> Self {
         Self {
             socket_path,
             event_bus_capacity: DEFAULT_EVENT_BUS_CAPACITY,
             store: StoreLocation::File(default_db_path()),
+            accounts: Vec::new(),
         }
     }
 
@@ -46,6 +51,7 @@ impl DaemonConfig {
             socket_path,
             event_bus_capacity: DEFAULT_EVENT_BUS_CAPACITY,
             store: StoreLocation::Memory,
+            accounts: Vec::new(),
         }
     }
 }

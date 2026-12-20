@@ -9,10 +9,12 @@ workspace = true
 
 [dependencies]
 mail-core.workspace = true
+mail-imap.workspace = true
 mail-protocol.workspace = true
 mail-store.workspace = true
 serde.workspace = true
 time.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+toml.workspace = true
 tracing.workspace = true
