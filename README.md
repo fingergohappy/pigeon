@@ -121,6 +121,7 @@
 | **M7 全能力补齐与生产加固** | ✅ `m7` | 动态 `AccessTokenProvider`（IMAP/SMTP `XOAUTH2` 自动续期）、IMAP Modified `UTF-7` 中文目录解码、`mail-gmail` 确定性 ID 映射与增量同步、完整 `mail-jmap` 收发、原生 `mail-graph`（Microsoft Graph API）、CLI `search` / `outbox` | 对象安全异步 Trait、RFC 3501 `UTF-7`、SHA-256 确定性映射、Mock HTTP 集成测试 | `mail-core/src/traits.rs` → `mail-imap/src/utf7.rs` → `mail-jmap/src/lib.rs` → `mail-graph/src/lib.rs` |
 | **M8 全邮箱远程搜索与中文分词** | ✅ `m8` | 全协议远程搜索（IMAP `UID SEARCH` / Gmail `X-GM-RAW` / Gmail API / `JMAP` / `Graph`）、SQLite `FTS5` 升级 `trigram` + 1–2 字 `LIKE` 兜底、可选 `sync_on_start = false` 零启动缓存开关 | SQLite v2 迁移重建索引、IMAP `X-GM-RAW` / `LITERAL+`、`All Mail` 自动发现 | `mail-store/src/migrations.rs` → `mail-imap/src/client.rs` → `mail-daemon/src/actor.rs` |
 | **M9 本机 / 远程 HTTP 双栈传输** | ✅ `m9` | `[server]` 支持 `mode = "local" | "http" | "both"`（`POST /rpc` + `SSE /events` + `GET /healthz` + 常量时间 Bearer Token 鉴权），`[client]` 支持 `mode = "local" | "http"` 全 CLI 命令透明切换 | 纯 Tokio `HTTP/1.1` + `SSE`、非回环强鉴权护栏、CLI 传输抽象 | `mail-daemon/src/http_server.rs` → `mail-cli/src/config.rs` → `mail-cli/src/client.rs` |
+| **M10 Mihomo 式外置 WebUI** | ✅ `m10` | `external_ui` 静态托管（`/ui/` + 路径穿越防护 + SPA fallback）、`CORS` 预检、`SSE ?token=` 鉴权、独立 Vite + React 19 + Tailwind CSS v4 外置 `webui/` SPA（多节点切换 / 三栏收发 / 双模搜索 / Outbox 监控） | `fs::canonicalize` 沙箱、零前端依赖污染后端、`base: './'` | `mail-daemon/src/http_server.rs` → `webui/src/App.tsx` |
 
 ---
 
@@ -234,6 +235,13 @@ curl -s -X POST http://127.0.0.1:7878/rpc \
   -H "Authorization: Bearer $(cat ~/.pigeon/api.token)" \
   -H "Content-Type: application/json" \
   -d '{"method":"ping"}'
+
+# Mihomo 风格外置 WebUI 构建与托管（Vite + React + Tailwind v4）
+cd webui && pnpm install && pnpm build && cd ..
+pigeon daemon --mode both --listen 127.0.0.1:7878 \
+  --api-token-file ~/.pigeon/api.token \
+  --external-ui "$PWD/webui/dist"
+# 浏览器打开 http://127.0.0.1:7878/ui/ 并填入 Token
 ```
 
 ```zsh

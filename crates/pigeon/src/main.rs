@@ -98,6 +98,9 @@ enum TopCommand {
         /// 保存 `HTTP` Bearer API Token 的受限文件路径（强制 `0600`）。
         #[arg(long, env = "PIGEON_API_TOKEN_FILE")]
         api_token_file: Option<PathBuf>,
+        /// Mihomo 风格外置 `WebUI` 静态产物目录（如 `webui/dist`）。
+        #[arg(long, env = "PIGEON_EXTERNAL_UI")]
+        external_ui: Option<PathBuf>,
     },
     /// 无头 Linux / 桌面端 `OAuth2` 授权引导工具（Google Gmail / Microsoft 365）。
     Auth {
@@ -178,6 +181,7 @@ async fn main() -> ExitCode {
             listen,
             api_token,
             api_token_file,
+            external_ui,
         } => {
             init_tracing();
             let config_path = cli.config.unwrap_or_else(default_config_path);
@@ -220,6 +224,8 @@ async fn main() -> ExitCode {
                 transport_mode,
                 http_listen,
                 http_token,
+                external_ui: external_ui.or(parsed.server.external_ui),
+                cors_origins: parsed.server.cors_origins,
             };
             match mail_daemon::run(daemon_config).await {
                 Ok(()) => ExitCode::SUCCESS,

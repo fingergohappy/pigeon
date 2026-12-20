@@ -35,7 +35,7 @@ use crate::accounts_config::{AccountConfig, SecretSourceConfig, ServerTransportM
 use crate::actor::{ActorOptions, ActorRegistry, spawn_account_actor_with_options};
 use crate::config::{DEFAULT_HTTP_LISTEN, DaemonConfig, StoreLocation};
 use crate::event_bus::EventBus;
-use crate::http_server::{http_accept_loop, validate_http_bind_security};
+use crate::http_server::{HttpServerOptions, http_accept_loop, validate_http_bind_security};
 use crate::outbox_worker::{AccountSenderEntry, SenderRegistry, spawn_outbox_worker};
 use crate::secret_store::MultiBackendSecretStore;
 
@@ -580,8 +580,12 @@ async fn start_inner(
     let http_task = http_listener.map(|(listener, _addr)| {
         let s = Arc::clone(&state);
         let t = tracker.clone();
-        let tok = config.http_token.clone();
-        tokio::spawn(http_accept_loop(listener, s, tok, t))
+        let opts = HttpServerOptions {
+            token: config.http_token.clone(),
+            external_ui: config.external_ui.clone(),
+            cors_origins: config.cors_origins.clone(),
+        };
+        tokio::spawn(http_accept_loop(listener, s, opts, t))
     });
 
     let accept_task = tokio::spawn(async move {

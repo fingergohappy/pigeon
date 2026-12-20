@@ -57,6 +57,11 @@ pub struct ServerConfig {
     pub api_token_file: Option<PathBuf>,
     /// 保存 API Bearer Token 的环境变量名。
     pub api_token_env: Option<String>,
+    /// Mihomo 风格外置 `WebUI` 静态产物目录（如 `webui/dist`），配置后可通过 `/ui/` 访问。
+    pub external_ui: Option<PathBuf>,
+    /// 允许跨域调用的 Origin 列表（留空或含 `"*"` 时允许任意 Origin，方便外置 `WebUI` 直连）。
+    #[serde(default)]
+    pub cors_origins: Vec<String>,
 }
 
 /// 顶层 TOML 配置。

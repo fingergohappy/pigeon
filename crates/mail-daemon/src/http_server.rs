@@ -1,9 +1,11 @@
-//! 纯 Tokio 实现的轻量 `HTTP` `JSON` `/rpc` + `SSE` `/events` 远程服务端（零额外依赖）。
+//! 纯 Tokio 实现的轻量 `HTTP` `JSON` `/rpc` + `SSE` `/events` + Mihomo 风格外置 `external_ui` 服务端。
 //!
-//! 复用 [`crate::server::dispatch_request`]，确保所有 `CLI` 命令在远程 `HTTP` 与本机 Unix Socket 下语义完全一致。
+//! 复用 [`crate::server::dispatch_request`]，确保所有 `CLI` 与 `WebUI` 命令和本机 Unix Socket 语义完全一致。
 
+use std::fs;
 use std::io;
 use std::net::SocketAddr;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use mail_core::{AccountId, MailError, SecretValue};
@@ -23,6 +25,14 @@ use crate::server::{ServerState, codec_error_to_rpc_error, dispatch_request};
 /// `HTTP` 请求头最大字节数（16 KiB，防止恶意慢速大头撑爆内存）。
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 
+/// `HTTP` 服务端运行时选项。
+#[derive(Debug, Clone)]
+pub(crate) struct HttpServerOptions {
+    pub(crate) token: Option<SecretValue>,
+    pub(crate) external_ui: Option<PathBuf>,
+    pub(crate) cors_origins: Vec<String>,
+}
+
 /// 安全校验：绑定非回环地址（如 `0.0.0.0` 或 Tailscale IP）时强制要求配置 API Token。
 pub(crate) fn validate_http_bind_security(
     addr: &SocketAddr,
@@ -41,10 +51,10 @@ pub(crate) fn validate_http_bind_security(
 pub(crate) async fn http_accept_loop(
     listener: TcpListener,
     state: Arc<ServerState>,
-    token: Option<SecretValue>,
+    options: HttpServerOptions,
     tracker: TaskTracker,
 ) {
-    let shared_token = Arc::new(token);
+    let shared_opts = Arc::new(options);
     loop {
         tokio::select! {
             () = state.shutdown.cancelled() => {
@@ -55,9 +65,9 @@ pub(crate) async fn http_accept_loop(
                 match accepted {
                     Ok((stream, _addr)) => {
                         let conn_state = Arc::clone(&state);
-                        let conn_token = Arc::clone(&shared_token);
+                        let conn_opts = Arc::clone(&shared_opts);
                         tracker.spawn(async move {
-                            if let Err(err) = handle_http_connection(stream, conn_state, conn_token.as_ref().as_ref()).await {
+                            if let Err(err) = handle_http_connection(stream, conn_state, &conn_opts).await {
                                 debug!(error = %err, "http connection closed with error");
                             }
                         });
@@ -71,7 +81,6 @@ pub(crate) async fn http_accept_loop(
     }
 }
 
-/// 已解析的最小 `HTTP/1.1` 请求。
 struct HttpRequest {
     method: String,
     target: String,
@@ -79,18 +88,17 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
-/// 请求解析失败对应的 `HTTP` 状态码。
 enum ParseError {
     Eof,
     BadRequest(&'static str),
     PayloadTooLarge,
 }
 
-/// 处理单条 `HTTP/1.1` 连接并路由到 `/healthz`、`/rpc`、`/events`。
+/// 处理单条 `HTTP/1.1` 连接并路由到 `CORS` 预检、`/healthz`、`/rpc`、`/events` 与 `/ui/*`。
 async fn handle_http_connection(
     stream: TcpStream,
     state: Arc<ServerState>,
-    expected_token: Option<&SecretValue>,
+    opts: &HttpServerOptions,
 ) -> io::Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -107,7 +115,8 @@ async fn handle_http_connection(
             };
             let body = serde_json::to_vec(&ResponseEnvelope::err(0, err))
                 .unwrap_or_else(|_| b"{}".to_vec());
-            return write_json_response(&mut write_half, "413 Payload Too Large", &body).await;
+            return write_json_response(&mut write_half, "413 Payload Too Large", &body, Some("*"))
+                .await;
         }
         Err(ParseError::BadRequest(msg)) => {
             let err = RpcError {
@@ -118,9 +127,14 @@ async fn handle_http_connection(
             };
             let body = serde_json::to_vec(&ResponseEnvelope::err(0, err))
                 .unwrap_or_else(|_| b"{}".to_vec());
-            return write_json_response(&mut write_half, "400 Bad Request", &body).await;
+            return write_json_response(&mut write_half, "400 Bad Request", &body, Some("*")).await;
         }
     };
+
+    let cors_origin = resolve_cors_origin(&req.headers, &opts.cors_origins);
+    if req.method == "OPTIONS" {
+        return write_cors_preflight(&mut write_half, cors_origin).await;
+    }
 
     let (path, query) = req
         .target
@@ -131,20 +145,30 @@ async fn handle_http_connection(
         ("GET", "/healthz") => {
             let body = serde_json::to_vec(&json!({ "status": "ok", "pid": state.pid }))
                 .unwrap_or_else(|_| b"{}".to_vec());
-            write_json_response(&mut write_half, "200 OK", &body).await
+            write_json_response(&mut write_half, "200 OK", &body, cors_origin).await
         }
         ("POST", "/rpc") => {
-            if !check_bearer_auth(&req.headers, expected_token) {
-                return write_unauthorized(&mut write_half).await;
+            if !check_bearer_auth(&req.headers, opts.token.as_ref()) {
+                return write_unauthorized(&mut write_half, cors_origin).await;
             }
-            handle_rpc(&mut write_half, &req.body, &state).await
+            handle_rpc(&mut write_half, &req.body, &state, cors_origin).await
         }
         ("GET", "/events") => {
-            if !check_bearer_auth(&req.headers, expected_token) {
-                return write_unauthorized(&mut write_half).await;
+            if !check_sse_auth(&req.headers, query, opts.token.as_ref()) {
+                return write_unauthorized(&mut write_half, cors_origin).await;
             }
-            let account = parse_query_account(query);
-            handle_sse_events(&mut write_half, account, &state).await
+            let account = parse_query_param(query, "account").and_then(|v| AccountId::new(v).ok());
+            handle_sse_events(&mut write_half, account, &state, cors_origin).await
+        }
+        ("GET", "/" | "/ui") if opts.external_ui.is_some() => {
+            let resp = "HTTP/1.1 302 Found\r\nLocation: /ui/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            write_half.write_all(resp.as_bytes()).await?;
+            write_half.flush().await
+        }
+        ("GET", p) if p.starts_with("/ui/") && opts.external_ui.is_some() => {
+            let root = opts.external_ui.as_deref().unwrap_or_else(|| Path::new(""));
+            let rel = &p["/ui/".len()..];
+            serve_static_ui(&mut write_half, root, rel).await
         }
         _ => {
             let err = RpcError {
@@ -155,8 +179,92 @@ async fn handle_http_connection(
             };
             let body = serde_json::to_vec(&ResponseEnvelope::err(0, err))
                 .unwrap_or_else(|_| b"{}".to_vec());
-            write_json_response(&mut write_half, "404 Not Found", &body).await
+            write_json_response(&mut write_half, "404 Not Found", &body, cors_origin).await
         }
+    }
+}
+
+/// 托管外置 `WebUI` 静态资源，严格防止路径穿越并支持 SPA fallback。
+async fn serve_static_ui(
+    write_half: &mut tokio::net::tcp::OwnedWriteHalf,
+    root: &Path,
+    rel: &str,
+) -> io::Result<()> {
+    if rel.contains('\0') {
+        return write_plain_status(write_half, "400 Bad Request", "invalid path").await;
+    }
+    let decoded = percent_decode(rel);
+    if decoded.contains('\0') || decoded.starts_with('/') {
+        return write_plain_status(write_half, "400 Bad Request", "invalid path").await;
+    }
+    for comp in Path::new(&decoded).components() {
+        if matches!(
+            comp,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
+            return write_plain_status(write_half, "403 Forbidden", "forbidden path").await;
+        }
+    }
+
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return write_plain_status(
+            write_half,
+            "404 Not Found",
+            "external_ui directory not found",
+        )
+        .await;
+    };
+
+    let candidate = if decoded.is_empty() {
+        canon_root.join("index.html")
+    } else {
+        let target = canon_root.join(&decoded);
+        match fs::canonicalize(&target) {
+            Ok(c) if c.starts_with(&canon_root) && c.is_file() => c,
+            Ok(c) if !c.starts_with(&canon_root) => {
+                return write_plain_status(write_half, "403 Forbidden", "forbidden path").await;
+            }
+            // 无后缀路径回退到 SPA `index.html`。
+            _ => canon_root.join("index.html"),
+        }
+    };
+
+    let Ok(bytes) = fs::read(&candidate) else {
+        return write_plain_status(write_half, "404 Not Found", "UI asset not found").await;
+    };
+
+    let mime = guess_mime_type(&candidate);
+    let cache = if decoded.starts_with("assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nCache-Control: {cache}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
+    write_half.write_all(head.as_bytes()).await?;
+    write_half.write_all(&bytes).await?;
+    write_half.flush().await
+}
+
+fn guess_mime_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") => "application/json; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        _ => "application/octet-stream",
     }
 }
 
@@ -165,6 +273,7 @@ async fn handle_rpc(
     write_half: &mut tokio::net::tcp::OwnedWriteHalf,
     body: &[u8],
     state: &ServerState,
+    cors_origin: Option<&str>,
 ) -> io::Result<()> {
     let envelope = if let Ok(env) = serde_json::from_slice::<RequestEnvelope>(body) {
         env
@@ -179,7 +288,7 @@ async fn handle_rpc(
             );
         let resp = ResponseEnvelope::err(0, codec_error_to_rpc_error(&codec_err));
         let encoded = serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec());
-        return write_json_response(write_half, "400 Bad Request", &encoded).await;
+        return write_json_response(write_half, "400 Bad Request", &encoded, cors_origin).await;
     };
 
     if envelope.protocol_version != PROTOCOL_VERSION {
@@ -192,13 +301,13 @@ async fn handle_rpc(
         };
         let encoded = serde_json::to_vec(&ResponseEnvelope::err(envelope.id, err))
             .unwrap_or_else(|_| b"{}".to_vec());
-        return write_json_response(write_half, "400 Bad Request", &encoded).await;
+        return write_json_response(write_half, "400 Bad Request", &encoded, cors_origin).await;
     }
 
     if matches!(envelope.request, Request::Shutdown) {
         let resp = ResponseEnvelope::ok(envelope.id, Response::ShutdownAck);
         let encoded = serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec());
-        write_json_response(write_half, "200 OK", &encoded).await?;
+        write_json_response(write_half, "200 OK", &encoded, cors_origin).await?;
         if !state.shutdown.is_cancelled() {
             state.event_bus.publish(Event::DaemonShuttingDown);
             state.shutdown.cancel();
@@ -208,7 +317,7 @@ async fn handle_rpc(
 
     let reply = dispatch_request(envelope.id, envelope.request, state).await;
     let encoded = serde_json::to_vec(&reply).unwrap_or_else(|_| b"{}".to_vec());
-    write_json_response(write_half, "200 OK", &encoded).await
+    write_json_response(write_half, "200 OK", &encoded, cors_origin).await
 }
 
 /// 处理 `GET /events`：以标准 `SSE` (`text/event-stream`) 实时推送事件流。
@@ -216,17 +325,21 @@ async fn handle_sse_events(
     write_half: &mut tokio::net::tcp::OwnedWriteHalf,
     account_filter: Option<AccountId>,
     state: &ServerState,
+    cors_origin: Option<&str>,
 ) -> io::Result<()> {
-    // 先订阅再写响应头，杜绝握手瞬间丢事件。
     let mut rx = state.event_bus.subscribe();
-    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n: connected\n\n";
+    let cors_header = cors_origin.map_or_else(String::new, |o| {
+        format!("Access-Control-Allow-Origin: {o}\r\n")
+    });
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n{cors_header}\r\n: connected\n\n"
+    );
     write_half.write_all(header.as_bytes()).await?;
     write_half.flush().await?;
 
     loop {
         tokio::select! {
             () = state.shutdown.cancelled() => {
-                // 排空关停前已发布进缓冲区的尾事件（如 `DaemonShuttingDown`）。
                 while let Ok(ev) = rx.try_recv() {
                     if matches_filter(&ev, account_filter.as_ref()) {
                         let _ = write_sse_event(write_half, &ev).await;
@@ -265,7 +378,6 @@ async fn write_sse_event(
 ) -> io::Result<()> {
     let mut line = encode_line(event)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
-    // `encode_line` 自带单个 `\n`，再补一个 `\n` 构成标准 SSE 帧分隔。
     line.push(b'\n');
     write_half.write_all(b"data: ").await?;
     write_half.write_all(&line).await?;
@@ -285,18 +397,84 @@ fn matches_filter(ev: &mail_protocol::EventEnvelope, filter: Option<&AccountId>)
     }
 }
 
-fn parse_query_account(query: &str) -> Option<AccountId> {
+fn resolve_cors_origin<'a>(headers: &'a [(String, String)], allowed: &[String]) -> Option<&'a str> {
+    if allowed.is_empty() || allowed.iter().any(|o| o.trim() == "*") {
+        return Some("*");
+    }
+    let req_origin = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("origin"))
+        .map(|(_, v)| v.as_str())?;
+    allowed
+        .iter()
+        .any(|o| o.trim().eq_ignore_ascii_case(req_origin))
+        .then_some(req_origin)
+}
+
+async fn write_cors_preflight(
+    write_half: &mut tokio::net::tcp::OwnedWriteHalf,
+    cors_origin: Option<&str>,
+) -> io::Result<()> {
+    let origin_header = cors_origin.map_or_else(String::new, |o| {
+        format!("Access-Control-Allow-Origin: {o}\r\n")
+    });
+    let resp = format!(
+        "HTTP/1.1 204 No Content\r\n{origin_header}Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Max-Age: 86400\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    write_half.write_all(resp.as_bytes()).await?;
+    write_half.flush().await
+}
+
+fn parse_query_param(query: &str, name: &str) -> Option<String> {
     query.split('&').find_map(|pair| {
         let (k, v) = pair.split_once('=')?;
-        if k == "account" && !v.is_empty() {
-            AccountId::new(v).ok()
+        if k == name && !v.is_empty() {
+            Some(percent_decode(v))
         } else {
             None
         }
     })
 }
 
-/// 常量时间比对 Bearer Token，避免通过响应耗时做时序探测。
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn check_bearer_auth(headers: &[(String, String)], expected: Option<&SecretValue>) -> bool {
     let Some(expected_tok) = expected else {
         return true;
@@ -313,19 +491,29 @@ fn check_bearer_auth(headers: &[(String, String)], expected: Option<&SecretValue
     else {
         return false;
     };
-    let a = presented.as_bytes();
-    let b = expected_tok.expose().as_bytes();
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    constant_time_eq(presented.as_bytes(), expected_tok.expose().as_bytes())
 }
 
-async fn write_unauthorized(write_half: &mut tokio::net::tcp::OwnedWriteHalf) -> io::Result<()> {
+/// `SSE` 鉴权：同时兼容 `Authorization: Bearer` 与浏览器 `EventSource` 使用的 `?token=` 参数。
+fn check_sse_auth(
+    headers: &[(String, String)],
+    query: &str,
+    expected: Option<&SecretValue>,
+) -> bool {
+    let Some(expected_tok) = expected else {
+        return true;
+    };
+    if check_bearer_auth(headers, Some(expected_tok)) {
+        return true;
+    }
+    parse_query_param(query, "token")
+        .is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected_tok.expose().as_bytes()))
+}
+
+async fn write_unauthorized(
+    write_half: &mut tokio::net::tcp::OwnedWriteHalf,
+    cors_origin: Option<&str>,
+) -> io::Result<()> {
     let err = RpcError {
         code: "UNAUTHORIZED".to_owned(),
         message: "missing or invalid Bearer API token".to_owned(),
@@ -334,16 +522,33 @@ async fn write_unauthorized(write_half: &mut tokio::net::tcp::OwnedWriteHalf) ->
     };
     let body =
         serde_json::to_vec(&ResponseEnvelope::err(0, err)).unwrap_or_else(|_| b"{}".to_vec());
-    write_json_response(write_half, "401 Unauthorized", &body).await
+    write_json_response(write_half, "401 Unauthorized", &body, cors_origin).await
+}
+
+async fn write_plain_status(
+    write_half: &mut tokio::net::tcp::OwnedWriteHalf,
+    status: &str,
+    msg: &str,
+) -> io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}",
+        msg.len()
+    );
+    write_half.write_all(head.as_bytes()).await?;
+    write_half.flush().await
 }
 
 async fn write_json_response(
     write_half: &mut tokio::net::tcp::OwnedWriteHalf,
     status: &str,
     body: &[u8],
+    cors_origin: Option<&str>,
 ) -> io::Result<()> {
+    let cors_header = cors_origin.map_or_else(String::new, |o| {
+        format!("Access-Control-Allow-Origin: {o}\r\n")
+    });
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{cors_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     write_half.write_all(head.as_bytes()).await?;

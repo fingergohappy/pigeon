@@ -40,6 +40,10 @@ pub struct DaemonConfig {
     pub http_listen: Option<String>,
     /// `HTTP` Bearer API Token（非回环地址强制要求）。
     pub http_token: Option<SecretValue>,
+    /// Mihomo 风格外置 `WebUI` 静态文件目录。
+    pub external_ui: Option<PathBuf>,
+    /// 允许跨域访问的 Origin 列表（留空默认 `*`）。
+    pub cors_origins: Vec<String>,
 }
 
 impl DaemonConfig {
@@ -54,6 +58,8 @@ impl DaemonConfig {
             transport_mode: ServerTransportMode::Local,
             http_listen: None,
             http_token: None,
+            external_ui: None,
+            cors_origins: Vec::new(),
         }
     }
 
@@ -68,6 +74,8 @@ impl DaemonConfig {
             transport_mode: ServerTransportMode::Local,
             http_listen: None,
             http_token: None,
+            external_ui: None,
+            cors_origins: Vec::new(),
         }
     }
 
@@ -82,6 +90,8 @@ impl DaemonConfig {
             transport_mode: ServerTransportMode::Http,
             http_listen: Some(listen),
             http_token: token,
+            external_ui: None,
+            cors_origins: Vec::new(),
         }
     }
 
@@ -100,6 +110,8 @@ impl DaemonConfig {
             transport_mode: ServerTransportMode::Both,
             http_listen: Some(listen),
             http_token: token,
+            external_ui: None,
+            cors_origins: Vec::new(),
         }
     }
 }

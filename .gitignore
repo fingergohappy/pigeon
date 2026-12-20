@@ -5,3 +5,5 @@
 *.db-wal
 *.db-shm
 .env
+webui/node_modules
+webui/dist

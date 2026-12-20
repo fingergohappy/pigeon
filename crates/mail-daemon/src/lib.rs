@@ -1495,4 +1495,86 @@ var = "PW"
         assert!(resp.contains("shutdown_ack"));
         http_handle.wait().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn external_ui_cors_and_sse_query_token_auth() {
+        use tokio::io::AsyncReadExt;
+
+        let ui_dir = PathBuf::from(format!("/tmp/pigeon-ui-t-{}", std::process::id()));
+        fs::create_dir_all(ui_dir.join("assets")).unwrap();
+        fs::write(
+            ui_dir.join("index.html"),
+            "<html><title>Pigeon</title></html>",
+        )
+        .unwrap();
+        fs::write(ui_dir.join("assets/app.js"), "console.log('ok');").unwrap();
+
+        let token = mail_core::SecretValue::new("ui-tok-123");
+        let cfg = DaemonConfig {
+            external_ui: Some(ui_dir.clone()),
+            ..DaemonConfig::in_memory_http("127.0.0.1:0".to_owned(), Some(token.clone()))
+        };
+        let handle = start(cfg).await.unwrap();
+        let addr = handle.http_addr().unwrap();
+
+        let send_http = |raw: String| async move {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream.write_all(raw.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            let mut out = String::new();
+            let _ = stream.read_to_string(&mut out).await.unwrap();
+            out
+        };
+
+        // 1. OPTIONS 预检返回 204 与 CORS 头。
+        let preflight = send_http(format!(
+            "OPTIONS /rpc HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://localhost:5173\r\nConnection: close\r\n\r\n"
+        ))
+        .await;
+        assert!(preflight.starts_with("HTTP/1.1 204 No Content"));
+        assert!(preflight.contains("Access-Control-Allow-Origin: *"));
+
+        // 2. `/ui/` 返回 index.html，`/ui/assets/app.js` 返回 JS，`/ui/../secret` 拦截。
+        let idx = send_http(format!(
+            "GET /ui/ HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        ))
+        .await;
+        assert!(idx.starts_with("HTTP/1.1 200 OK"));
+        assert!(idx.contains("<title>Pigeon</title>"));
+
+        let js = send_http(format!(
+            "GET /ui/assets/app.js HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        ))
+        .await;
+        assert!(js.starts_with("HTTP/1.1 200 OK"));
+        assert!(js.contains("application/javascript"));
+
+        let trav = send_http(format!(
+            "GET /ui/../etc/passwd HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        ))
+        .await;
+        assert!(trav.starts_with("HTTP/1.1 403 Forbidden"));
+
+        // 3. SSE `?token=` 错误返回 401，正确返回 200。
+        let bad_sse = send_http(format!(
+            "GET /events?token=wrong HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        ))
+        .await;
+        assert!(bad_sse.starts_with("HTTP/1.1 401 Unauthorized"));
+
+        let mut ok_sse = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /events?token={} HTTP/1.1\r\nHost: {addr}\r\n\r\n",
+            token.expose()
+        );
+        ok_sse.write_all(req.as_bytes()).await.unwrap();
+        ok_sse.flush().await.unwrap();
+        let mut buf = [0u8; 512];
+        let n = ok_sse.read(&mut buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200 OK"));
+
+        handle.shutdown();
+        handle.wait().await.unwrap();
+        let _ = fs::remove_dir_all(&ui_dir);
+    }
 }
