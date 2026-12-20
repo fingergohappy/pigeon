@@ -7,6 +7,7 @@ import {
   FileEdit,
   Folder as FolderIcon,
   Inbox,
+  Layers,
   Mail,
   Paperclip,
   PenSquare,
@@ -50,6 +51,11 @@ import {
 } from './types';
 
 const PAGE_SIZE = 25;
+const ALL_ACCOUNTS = '__all__';
+
+interface AccountMessage extends MessageSummary {
+  accountId: string;
+}
 
 function folderIcon(specialUse: SpecialUse | null) {
   switch (specialUse) {
@@ -87,6 +93,15 @@ function stateDot(state: string): string {
   }
 }
 
+function sortByDateDesc(list: AccountMessage[]): AccountMessage[] {
+  return [...list].sort((a, b) => {
+    const ta = a.date ? Date.parse(a.date) : 0;
+    const tb = b.date ? Date.parse(b.date) : 0;
+    if (ta !== tb) return tb - ta;
+    return b.uid - a.uid;
+  });
+}
+
 export default function App() {
   const [profiles, setProfiles] = useState<ServerProfile[]>(() => loadProfiles());
   const [activeProfileId, setActiveProfileId] = useState<string>(() =>
@@ -104,17 +119,18 @@ export default function App() {
 
   const [accounts, setAccounts] = useState<AccountSummary[]>([]);
   const [activeAccount, setActiveAccount] = useState<string>('');
-  const [folders, setFolders] = useState<Folder[]>([]);
+  const [foldersByAccount, setFoldersByAccount] = useState<Record<string, Folder[]>>({});
   const [activeFolder, setActiveFolder] = useState<string>('INBOX');
   const [view, setView] = useState<'mail' | 'outbox'>('mail');
 
-  const [messages, setMessages] = useState<MessageSummary[]>([]);
+  const [messages, setMessages] = useState<AccountMessage[]>([]);
   const [loadingList, setLoadingList] = useState(false);
   const [offset, setOffset] = useState(0);
   const [searchInput, setSearchInput] = useState('');
   const [searchRemote, setSearchRemote] = useState(true);
   const [activeQuery, setActiveQuery] = useState('');
 
+  const [selectedAccountId, setSelectedAccountId] = useState<string>('');
   const [selectedDetail, setSelectedDetail] = useState<MessageDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
 
@@ -123,9 +139,14 @@ export default function App() {
   const [loadingOutbox, setLoadingOutbox] = useState(false);
 
   const [composeOpen, setComposeOpen] = useState(false);
+  const [composeAccountId, setComposeAccountId] = useState<string>('');
   const [replyTarget, setReplyTarget] = useState<MessageDetail | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<number | null>(null);
+
+  const isUnified = activeAccount === ALL_ACCOUNTS;
+  const activeFolders = isUnified ? [] : foldersByAccount[activeAccount] ?? [];
+  const selectedFolders = selectedAccountId ? foldersByAccount[selectedAccountId] ?? [] : [];
 
   const showToast = useCallback((text: string) => {
     setToast(text);
@@ -154,7 +175,11 @@ export default function App() {
       ]);
       setStatus(st);
       setAccounts(accs);
-      setActiveAccount((prev) => (prev && accs.some((a) => a.id === prev) ? prev : accs[0]?.id ?? ''));
+      setActiveAccount((prev) => {
+        if (prev === ALL_ACCOUNTS && accs.length > 1) return prev;
+        if (prev && accs.some((a) => a.id === prev)) return prev;
+        return accs.length > 1 ? ALL_ACCOUNTS : accs[0]?.id ?? '';
+      });
     } catch (err) {
       setStatus(null);
       handleApiError(err);
@@ -163,12 +188,10 @@ export default function App() {
 
   const loadFolders = useCallback(
     async (account: string) => {
-      if (!account) return;
+      if (!account || account === ALL_ACCOUNTS) return;
       try {
         const list = await rpcCall<Folder[]>(activeProfile, 'list_folders', { account });
-        setFolders(list);
-        const inbox = list.find((f) => f.special_use === 'inbox');
-        if (inbox) setActiveFolder((prev) => prev || inbox.path);
+        setFoldersByAccount((prev) => ({ ...prev, [account]: list }));
       } catch (err) {
         handleApiError(err);
       }
@@ -177,28 +200,59 @@ export default function App() {
   );
 
   const loadMessages = useCallback(
-    async (account: string, folder: string, nextOffset: number, query: string, remote: boolean) => {
+    async (
+      account: string,
+      folder: string,
+      nextOffset: number,
+      query: string,
+      remote: boolean,
+      allAccounts: AccountSummary[],
+    ) => {
       if (!account) return;
       setLoadingList(true);
       try {
-        if (query.trim()) {
-          const params: Record<string, unknown> = {
-            account,
-            query: query.trim(),
-            limit: PAGE_SIZE,
-            remote,
-          };
-          const hits = await rpcCall<MessageSummary[]>(activeProfile, 'search_messages', params);
-          setMessages(hits);
-        } else {
-          const list = await rpcCall<MessageSummary[]>(activeProfile, 'list_messages', {
-            account,
-            folder,
-            limit: PAGE_SIZE,
-            offset: nextOffset,
-          });
-          setMessages(list);
+        if (account === ALL_ACCOUNTS) {
+          const targets = allAccounts.map((a) => a.id);
+          const settled = await Promise.allSettled(
+            targets.map(async (accId) => {
+              const rows = query.trim()
+                ? await rpcCall<MessageSummary[]>(activeProfile, 'search_messages', {
+                    account: accId,
+                    query: query.trim(),
+                    limit: PAGE_SIZE,
+                    remote,
+                  })
+                : await rpcCall<MessageSummary[]>(activeProfile, 'list_messages', {
+                    account: accId,
+                    folder: 'INBOX',
+                    limit: PAGE_SIZE,
+                    offset: nextOffset,
+                  });
+              return rows.map((r): AccountMessage => ({ ...r, accountId: accId }));
+            }),
+          );
+          const merged: AccountMessage[] = [];
+          for (const res of settled) {
+            if (res.status === 'fulfilled') merged.push(...res.value);
+          }
+          setMessages(sortByDateDesc(merged));
+          return;
         }
+
+        const rows = query.trim()
+          ? await rpcCall<MessageSummary[]>(activeProfile, 'search_messages', {
+              account,
+              query: query.trim(),
+              limit: PAGE_SIZE,
+              remote,
+            })
+          : await rpcCall<MessageSummary[]>(activeProfile, 'list_messages', {
+              account,
+              folder,
+              limit: PAGE_SIZE,
+              offset: nextOffset,
+            });
+        setMessages(rows.map((r): AccountMessage => ({ ...r, accountId: account })));
       } catch (err) {
         handleApiError(err);
       } finally {
@@ -223,12 +277,16 @@ export default function App() {
     }
   }, [activeProfile, outboxPendingOnly, handleApiError]);
 
-  const openMessage = async (summary: MessageSummary) => {
+  const openMessage = async (summary: AccountMessage) => {
     setView('mail');
+    setSelectedAccountId(summary.accountId);
     setLoadingDetail(true);
+    if (!foldersByAccount[summary.accountId]) {
+      void loadFolders(summary.accountId);
+    }
     try {
       const detail = await rpcCall<MessageDetail>(activeProfile, 'read_message', {
-        account: activeAccount,
+        account: summary.accountId,
         folder: summary.folder,
         uid: summary.uid,
       });
@@ -245,16 +303,20 @@ export default function App() {
   }, [loadBootstrap]);
 
   useEffect(() => {
-    if (activeAccount) {
+    if (activeAccount && activeAccount !== ALL_ACCOUNTS) {
       void loadFolders(activeAccount);
+    } else if (activeAccount === ALL_ACCOUNTS) {
+      accounts.forEach((acc) => {
+        if (!foldersByAccount[acc.id]) void loadFolders(acc.id);
+      });
     }
-  }, [activeAccount, loadFolders]);
+  }, [activeAccount, accounts, foldersByAccount, loadFolders]);
 
   useEffect(() => {
-    if (activeAccount && activeFolder) {
-      void loadMessages(activeAccount, activeFolder, offset, activeQuery, searchRemote);
+    if (activeAccount) {
+      void loadMessages(activeAccount, activeFolder, offset, activeQuery, searchRemote, accounts);
     }
-  }, [activeAccount, activeFolder, offset, activeQuery, searchRemote, loadMessages]);
+  }, [activeAccount, activeFolder, offset, activeQuery, searchRemote, accounts, loadMessages]);
 
   useEffect(() => {
     if (view === 'outbox') {
@@ -262,7 +324,6 @@ export default function App() {
     }
   }, [view, loadOutbox]);
 
-  // 实时 SSE 订阅：收到新邮件 / Outbox 状态变更 / 账号状态变化即时刷新。
   useEffect(() => {
     if (!activeProfile) return;
     const unsub = subscribeEvents(
@@ -270,9 +331,9 @@ export default function App() {
       (ev: EventEnvelope) => {
         const e = ev.event;
         if (e.event === 'new_mail') {
-          showToast(`收到新邮件：${e.summary.subject}`);
-          if (e.account === activeAccount && !activeQuery) {
-            void loadMessages(activeAccount, activeFolder, offset, '', searchRemote);
+          showToast(`[${e.account}] 新邮件：${e.summary.subject}`);
+          if ((isUnified || e.account === activeAccount) && !activeQuery) {
+            void loadMessages(activeAccount, activeFolder, offset, '', searchRemote, accounts);
           }
         } else if (e.event === 'outbox_updated') {
           if (view === 'outbox') void loadOutbox();
@@ -296,6 +357,8 @@ export default function App() {
     offset,
     activeQuery,
     searchRemote,
+    isUnified,
+    accounts,
     view,
     loadMessages,
     loadOutbox,
@@ -335,18 +398,21 @@ export default function App() {
     save_to: null,
   });
 
-  const handleSaveDraft = async (payload: DraftPayload) => {
+  const handleSaveDraft = async (accountId: string, payload: DraftPayload) => {
     const res = await rpcCall<{ folder: string; uid: number }>(activeProfile, 'save_draft', {
-      account: activeAccount,
+      account: accountId,
       folder: null,
       message: buildOutgoing(payload),
     });
     showToast(`草稿已保存到 ${res.folder} (UID ${res.uid})`);
   };
 
-  const handleSend = async (payload: DraftPayload & { idempotencyKey: string }) => {
+  const handleSend = async (
+    accountId: string,
+    payload: DraftPayload & { idempotencyKey: string },
+  ) => {
     await rpcCall(activeProfile, 'send_message', {
-      account: activeAccount,
+      account: accountId,
       idempotency_key: payload.idempotencyKey,
       message: buildOutgoing(payload),
     });
@@ -354,25 +420,27 @@ export default function App() {
     if (view === 'outbox') void loadOutbox();
   };
 
-  const handleMove = async (detail: MessageDetail, targetFolder: string) => {
+  const handleMove = async (accountId: string, detail: MessageDetail, targetFolder: string) => {
     try {
       await rpcCall(activeProfile, 'move_message', {
-        account: activeAccount,
+        account: accountId,
         from: detail.summary.folder,
         uid: detail.summary.uid,
         to: targetFolder,
       });
       setSelectedDetail(null);
       showToast('邮件已移动');
-      void loadMessages(activeAccount, activeFolder, offset, activeQuery, searchRemote);
+      void loadMessages(activeAccount, activeFolder, offset, activeQuery, searchRemote, accounts);
     } catch (err) {
       handleApiError(err);
     }
   };
 
+  const accountState = (id: string) =>
+    status?.accounts.find((a) => a.account === id)?.state ?? 'disconnected';
+
   return (
     <div className="flex h-full flex-col bg-slate-950 text-slate-100">
-      {/* 顶栏状态条 */}
       <header className="flex h-12 shrink-0 items-center justify-between border-b border-slate-800/90 bg-slate-900/70 px-4 backdrop-blur">
         <div className="flex items-center gap-3">
           <div className="flex items-center gap-2 font-semibold tracking-tight text-slate-100">
@@ -441,71 +509,119 @@ export default function App() {
         </div>
       )}
 
-      {/* 三栏工作台 */}
       <div className="flex min-h-0 flex-1">
-        {/* 左栏：账号与目录 */}
+        {/* 左栏：多邮箱账号与目录树 */}
         <aside className="flex w-56 shrink-0 flex-col border-r border-slate-800/90 bg-slate-900/40">
-          <div className="space-y-2 p-3">
+          <div className="p-3 pb-2">
             <button
               type="button"
-              disabled={!activeAccount}
+              disabled={accounts.length === 0}
               onClick={() => {
                 setReplyTarget(null);
+                setComposeAccountId(isUnified ? accounts[0]?.id ?? '' : activeAccount);
                 setComposeOpen(true);
               }}
               className="flex w-full items-center justify-center gap-2 rounded-xl bg-sky-500 px-3 py-2 text-xs font-semibold text-slate-950 transition hover:bg-sky-400 disabled:opacity-40"
             >
               <PenSquare className="h-3.5 w-3.5" /> 写邮件 / 草稿
             </button>
-
-            {accounts.length > 0 && (
-              <select
-                value={activeAccount}
-                onChange={(e) => {
-                  setActiveAccount(e.target.value);
-                  setActiveFolder('INBOX');
-                  setSelectedDetail(null);
-                  setOffset(0);
-                }}
-                className="w-full rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 outline-none focus:border-sky-500"
-              >
-                {accounts.map((acc) => (
-                  <option key={acc.id} value={acc.id}>
-                    {acc.display_name} ({acc.email.address})
-                  </option>
-                ))}
-              </select>
-            )}
           </div>
 
           <nav className="flex-1 space-y-0.5 overflow-y-auto px-2 pb-3">
-            {folders
-              .filter((f) => f.selectable)
-              .map((f) => {
-                const selected = view === 'mail' && activeFolder === f.path;
-                return (
+            {accounts.length > 0 && (
+              <div className="mb-2 space-y-0.5">
+                <div className="px-2.5 pb-1 pt-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                  邮箱账号
+                </div>
+                {accounts.length > 1 && (
                   <button
-                    key={f.path}
                     type="button"
                     onClick={() => {
                       setView('mail');
-                      setActiveFolder(f.path);
-                      setActiveQuery('');
-                      setSearchInput('');
-                      setOffset(0);
+                      setActiveAccount(ALL_ACCOUNTS);
+                      setActiveFolder('INBOX');
                       setSelectedDetail(null);
+                      setOffset(0);
                     }}
-                    className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
-                      selected
+                    className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
+                      view === 'mail' && isUnified
                         ? 'bg-sky-500/15 font-medium text-sky-300'
                         : 'text-slate-300 hover:bg-slate-800/70'
                     }`}
                   >
-                    {folderIcon(f.special_use)}
-                    <span className="truncate">{f.name}</span>
+                    <Layers className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">全部收件箱</span>
                   </button>
-                );
-              })}
+                )}
+                {accounts.map((acc) => {
+                  const active = view === 'mail' && activeAccount === acc.id;
+                  return (
+                    <button
+                      key={acc.id}
+                      type="button"
+                      onClick={() => {
+                        setView('mail');
+                        setActiveAccount(acc.id);
+                        setActiveFolder('INBOX');
+                        setSelectedDetail(null);
+                        setOffset(0);
+                      }}
+                      className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
+                        active
+                          ? 'bg-sky-500/15 font-medium text-sky-300'
+                          : 'text-slate-300 hover:bg-slate-800/70'
+                      }`}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <span
+                          className={`h-1.5 w-1.5 shrink-0 rounded-full ${stateDot(accountState(acc.id))}`}
+                        />
+                        <span className="truncate">{acc.id}</span>
+                      </span>
+                      <span className="truncate text-[10px] text-slate-500">
+                        {acc.email.address.split('@')[0]}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {!isUnified && activeFolders.length > 0 && (
+              <>
+                <div className="my-2 border-t border-slate-800/80" />
+                <div className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                  文件夹
+                </div>
+                {activeFolders
+                  .filter((f) => f.selectable)
+                  .map((f) => {
+                    const selected = view === 'mail' && activeFolder === f.path;
+                    return (
+                      <button
+                        key={f.path}
+                        type="button"
+                        onClick={() => {
+                          setView('mail');
+                          setActiveFolder(f.path);
+                          setActiveQuery('');
+                          setSearchInput('');
+                          setOffset(0);
+                          setSelectedDetail(null);
+                        }}
+                        className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
+                          selected
+                            ? 'bg-sky-500/15 font-medium text-sky-300'
+                            : 'text-slate-300 hover:bg-slate-800/70'
+                        }`}
+                      >
+                        {folderIcon(f.special_use)}
+                        <span className="truncate">{f.name}</span>
+                      </button>
+                    );
+                  })}
+              </>
+            )}
 
             <div className="my-2 border-t border-slate-800/80" />
             <button
@@ -577,6 +693,7 @@ export default function App() {
                         offset,
                         activeQuery,
                         searchRemote,
+                        accounts,
                       )
                     }
                     className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
@@ -588,7 +705,7 @@ export default function App() {
               </div>
             </div>
 
-            <div className="flex-1 overflow-y-auto divide-y divide-slate-800/60">
+            <div className="flex-1 divide-y divide-slate-800/60 overflow-y-auto">
               {loadingList && messages.length === 0 ? (
                 <div className="p-6 text-center text-xs text-slate-500">加载中...</div>
               ) : messages.length === 0 ? (
@@ -597,11 +714,12 @@ export default function App() {
                 messages.map((m) => {
                   const seen = isSeen(m.flags);
                   const active =
+                    selectedAccountId === m.accountId &&
                     selectedDetail?.summary.uid === m.uid &&
                     selectedDetail?.summary.folder === m.folder;
                   return (
                     <button
-                      key={`${m.folder}-${m.uid}`}
+                      key={`${m.accountId}-${m.folder}-${m.uid}`}
                       type="button"
                       onClick={() => void openMessage(m)}
                       className={`flex w-full flex-col gap-1 px-3.5 py-3 text-left transition ${
@@ -618,6 +736,11 @@ export default function App() {
                           >
                             {formatShortAddress(m.from[0])}
                           </span>
+                          {isUnified && (
+                            <span className="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[9px] text-sky-300">
+                              {m.accountId}
+                            </span>
+                          )}
                         </div>
                         <span className="shrink-0 text-[10px] text-slate-500">
                           {formatDateShort(m.date)}
@@ -670,7 +793,6 @@ export default function App() {
           </section>
         )}
 
-        {/* 右栏：正文阅读或 Outbox 队列 */}
         <main className="min-w-0 flex-1 bg-slate-950">
           {view === 'outbox' ? (
             <OutboxView
@@ -682,10 +804,12 @@ export default function App() {
             />
           ) : (
             <MessagePane
+              accountId={selectedAccountId}
               detail={selectedDetail}
               loading={loadingDetail}
-              folders={folders}
-              onReply={(detail) => {
+              folders={selectedFolders}
+              onReply={(accId, detail) => {
+                setComposeAccountId(accId);
                 setReplyTarget(detail);
                 setComposeOpen(true);
               }}
@@ -716,7 +840,8 @@ export default function App() {
 
       {composeOpen && (
         <ComposeModal
-          accountId={activeAccount}
+          accounts={accounts}
+          defaultAccountId={composeAccountId || accounts[0]?.id || ''}
           replyTo={replyTarget}
           onSaveDraft={handleSaveDraft}
           onSend={handleSend}

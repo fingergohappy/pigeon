@@ -1,12 +1,16 @@
 import { useState } from 'react';
 import { FileEdit, Send, X } from 'lucide-react';
-import type { MessageDetail } from '../types';
+import type { AccountSummary, MessageDetail } from '../types';
 
 interface Props {
-  accountId: string;
+  accounts: AccountSummary[];
+  defaultAccountId: string;
   replyTo?: MessageDetail | null;
-  onSaveDraft: (payload: DraftPayload) => Promise<void>;
-  onSend: (payload: DraftPayload & { idempotencyKey: string }) => Promise<void>;
+  onSaveDraft: (accountId: string, payload: DraftPayload) => Promise<void>;
+  onSend: (
+    accountId: string,
+    payload: DraftPayload & { idempotencyKey: string },
+  ) => Promise<void>;
   onClose: () => void;
 }
 
@@ -26,7 +30,14 @@ function parseList(raw: string): string[] {
     .filter(Boolean);
 }
 
-export function ComposeModal({ accountId, replyTo, onSaveDraft, onSend, onClose }: Props) {
+export function ComposeModal({
+  accounts,
+  defaultAccountId,
+  replyTo,
+  onSaveDraft,
+  onSend,
+  onClose,
+}: Props) {
   const initialTo = replyTo
     ? replyTo.summary.from.map((a) => a.address).join(', ')
     : '';
@@ -45,6 +56,7 @@ export function ComposeModal({ accountId, replyTo, onSaveDraft, onSend, onClose 
       ]
     : [];
 
+  const [accountId, setAccountId] = useState(defaultAccountId || accounts[0]?.id || '');
   const [to, setTo] = useState(initialTo);
   const [cc, setCc] = useState('');
   const [subject, setSubject] = useState(initialSubject);
@@ -53,6 +65,10 @@ export function ComposeModal({ accountId, replyTo, onSaveDraft, onSend, onClose 
   const [error, setError] = useState<string | null>(null);
 
   const buildPayload = (): DraftPayload | null => {
+    if (!accountId) {
+      setError('请选择发件账号');
+      return null;
+    }
     const toList = parseList(to);
     if (toList.length === 0) {
       setError('请至少填写一个收件人邮箱');
@@ -78,7 +94,7 @@ export function ComposeModal({ accountId, replyTo, onSaveDraft, onSend, onClose 
     setBusy('draft');
     setError(null);
     try {
-      await onSaveDraft(payload);
+      await onSaveDraft(accountId, payload);
       onClose();
     } catch (err) {
       setError((err as Error).message);
@@ -97,7 +113,7 @@ export function ComposeModal({ accountId, replyTo, onSaveDraft, onSend, onClose 
         typeof crypto !== 'undefined' && 'randomUUID' in crypto
           ? `webui-${crypto.randomUUID()}`
           : `webui-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-      await onSend({ ...payload, idempotencyKey });
+      await onSend(accountId, { ...payload, idempotencyKey });
       onClose();
     } catch (err) {
       setError((err as Error).message);
@@ -124,6 +140,22 @@ export function ComposeModal({ accountId, replyTo, onSaveDraft, onSend, onClose 
         </div>
 
         <div className="space-y-3 p-5">
+          {accounts.length > 1 && (
+            <div className="flex items-center gap-3 border-b border-slate-800 pb-2">
+              <span className="w-12 text-xs text-slate-400">发件人</span>
+              <select
+                value={accountId}
+                onChange={(e) => setAccountId(e.target.value)}
+                className="flex-1 bg-slate-900 text-sm text-slate-100 outline-none"
+              >
+                {accounts.map((acc) => (
+                  <option key={acc.id} value={acc.id}>
+                    {acc.display_name} &lt;{acc.email.address}&gt;
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
           <div className="flex items-center gap-3 border-b border-slate-800 pb-2">
             <span className="w-12 text-xs text-slate-400">收件人</span>
             <input
