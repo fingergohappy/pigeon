@@ -1,6 +1,8 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { MailPlus, Trash2, X } from 'lucide-react';
 import type { AccountRuntimeStatus, AccountSummary, ProtocolKind } from '../types';
+import { getAvatarTone, getInitials } from '../ui';
+import { ModalDialog } from './ModalDialog';
 
 interface Props {
   accounts: AccountSummary[];
@@ -98,21 +100,38 @@ const PRESETS: Preset[] = [
   },
 ];
 
-function stateDot(state: string): string {
+function statusLabel(state: string): { text: string; dot: string } {
   switch (state) {
     case 'idle':
-      return 'bg-emerald-400';
+      return { text: '空闲', dot: 'bg-emerald-500' };
     case 'connecting':
+      return { text: '连接中', dot: 'bg-blue-500 animate-pulse' };
     case 'syncing':
-      return 'bg-sky-400 animate-pulse';
+      return { text: '同步中', dot: 'bg-blue-500 animate-pulse' };
     case 'error':
-      return 'bg-rose-400';
+      return { text: '异常', dot: 'bg-rose-500' };
     default:
-      return 'bg-slate-500';
+      return { text: '未连接', dot: 'bg-stone-400' };
   }
 }
 
+const INPUT_CLS =
+  'w-full rounded-lg border border-[var(--border)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs text-[var(--text-primary)] outline-none transition placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent)]/15';
+
 export function AccountsModal({ accounts, statuses, onUpsert, onDelete, onClose }: Props) {
+  const titleId = useId();
+  const idInputId = useId();
+  const nameInputId = useId();
+  const addrInputId = useId();
+  const nickInputId = useId();
+  const imapHostId = useId();
+  const imapPortId = useId();
+  const smtpHostId = useId();
+  const smtpPortId = useId();
+  const smtpSecId = useId();
+  const jmapUrlId = useId();
+  const secretId = useId();
+
   const [presetKey, setPresetKey] = useState('gmail');
   const [id, setId] = useState('');
   const [displayName, setDisplayName] = useState('');
@@ -131,6 +150,8 @@ export function AccountsModal({ accounts, statuses, onUpsert, onDelete, onClose 
   const [secret, setSecret] = useState('');
   const [syncOnStart, setSyncOnStart] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
 
@@ -197,84 +218,136 @@ export function AccountsModal({ accounts, statuses, onUpsert, onDelete, onClose 
     }
   };
 
-  const handleDelete = async (accId: string) => {
-    if (!window.confirm(`确定移除邮箱账号 "${accId}" 吗？（将同步清理本地缓存与凭证文件）`)) return;
+  const handleConfirmDelete = async (accId: string) => {
+    setDeletingId(accId);
     setError(null);
     setSuccess(null);
     try {
       await onDelete(accId);
+      setConfirmDeleteId(null);
       setSuccess(`已移除账号 ${accId}`);
     } catch (err) {
       setError((err as Error).message);
+    } finally {
+      setDeletingId(null);
     }
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-      <div className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl">
-        <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
-          <div className="flex items-center gap-2 font-medium text-slate-100">
-            <MailPlus className="h-4 w-4 text-sky-400" />
-            <span>配置邮箱账号（热加载 · 无需重启）</span>
+    <ModalDialog open onClose={onClose} labelledBy={titleId} maxWidthClass="max-w-3xl">
+      <div className="flex max-h-[88vh] flex-col">
+        <div className="flex items-center justify-between border-b border-[var(--border)] px-6 py-4">
+          <div className="flex items-center gap-3">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent-text)]">
+              <MailPlus className="h-4 w-4" />
+            </div>
+            <div>
+              <h2 id={titleId} className="text-sm font-semibold text-[var(--text-primary)]">
+                邮箱账号
+              </h2>
+              <p className="text-[11px] text-[var(--text-muted)]">保存后立即生效，无需重启服务</p>
+            </div>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+            aria-label="关闭窗口"
+            className="rounded-lg p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
         <div className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto md:grid-cols-5">
-          {/* 左：已配置账号 */}
-          <div className="border-b border-slate-800 bg-slate-950/40 p-4 md:col-span-2 md:border-r md:border-b-0">
-            <div className="mb-2.5 text-xs font-medium uppercase tracking-wider text-slate-400">
-              已接入邮箱（{accounts.length}）
+          {/* 左：已接入账号 */}
+          <div className="border-b border-[var(--border)] bg-[var(--bg-rail)] p-5 md:col-span-2 md:border-b-0 md:border-r">
+            <div className="mb-3 flex items-center justify-between">
+              <span className="text-[11px] font-medium text-[var(--text-muted)]">已接入邮箱</span>
+              <span className="tabular-nums rounded-full bg-[var(--bg-hover)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
+                {accounts.length}
+              </span>
             </div>
+
             <div className="space-y-2">
               {accounts.map((acc) => {
                 const st = statuses.find((s) => s.account === acc.id);
+                const info = statusLabel(st?.state ?? 'disconnected');
+                const tone = getAvatarTone(acc.email.address);
+                const isConfirming = confirmDeleteId === acc.id;
+
                 return (
                   <div
                     key={acc.id}
-                    className="flex items-start justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900/70 p-3"
+                    className="rounded-xl border border-[var(--border)] bg-[var(--bg-canvas)] p-3"
                   >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span
-                          className={`h-2 w-2 shrink-0 rounded-full ${stateDot(st?.state ?? 'disconnected')}`}
-                        />
-                        <span className="truncate text-xs font-semibold text-slate-100">
-                          {acc.id}
-                        </span>
-                        <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
-                          {acc.protocol}
-                        </span>
+                    <div className="flex items-start gap-2.5">
+                      <div
+                        className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold"
+                        style={{ backgroundColor: tone.bg, color: tone.fg }}
+                        aria-hidden="true"
+                      >
+                        {getInitials(acc.display_name || acc.id)}
                       </div>
-                      <div className="mt-1 truncate text-[11px] text-slate-400">
-                        {acc.email.address}
-                      </div>
-                      {st && (
-                        <div className="mt-0.5 text-[10px] text-slate-500">
-                          状态：{st.state}
-                          {st.last_error ? ` (${st.last_error})` : ''}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                            {acc.id}
+                          </span>
+                          <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
+                            {acc.protocol}
+                          </span>
                         </div>
+                        <div className="mt-0.5 truncate text-[11px] text-[var(--text-secondary)]">
+                          {acc.email.address}
+                        </div>
+                        <div className="mt-1.5 flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                          <span className={`h-1.5 w-1.5 rounded-full ${info.dot}`} />
+                          <span>{info.text}</span>
+                          {st?.last_error && (
+                            <span className="truncate text-[var(--danger)]">({st.last_error})</span>
+                          )}
+                        </div>
+                      </div>
+                      {!isConfirming && (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(acc.id)}
+                          aria-label={`移除账号 ${acc.id}`}
+                          className="rounded-lg p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
                       )}
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => void handleDelete(acc.id)}
-                      className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-800 hover:text-rose-400"
-                      title="删除账号"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+
+                    {isConfirming && (
+                      <div className="mt-2.5 flex items-center justify-between gap-2 rounded-lg border border-[var(--danger-border)] bg-[var(--danger-soft)] px-2.5 py-2 text-[11px]">
+                        <span className="text-[var(--danger)]">将清理缓存与凭证</span>
+                        <div className="flex shrink-0 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(null)}
+                            className="rounded px-2 py-0.5 font-medium text-[var(--text-secondary)] hover:bg-black/5"
+                          >
+                            取消
+                          </button>
+                          <button
+                            type="button"
+                            disabled={deletingId === acc.id}
+                            onClick={() => void handleConfirmDelete(acc.id)}
+                            className="rounded bg-[var(--danger)] px-2 py-0.5 font-medium text-white hover:brightness-95 disabled:opacity-50"
+                          >
+                            {deletingId === acc.id ? '移除中…' : '确认删除'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 );
               })}
+
               {accounts.length === 0 && (
-                <div className="rounded-xl border border-dashed border-slate-800 p-4 text-center text-xs text-slate-500">
+                <div className="rounded-xl border border-dashed border-[var(--border-strong)] p-5 text-center text-xs text-[var(--text-muted)]">
                   还没有配置任何邮箱
                 </div>
               )}
@@ -282,19 +355,19 @@ export function AccountsModal({ accounts, statuses, onUpsert, onDelete, onClose 
           </div>
 
           {/* 右：新增 / 更新表单 */}
-          <form onSubmit={handleSubmit} className="space-y-3.5 p-5 md:col-span-3">
+          <form onSubmit={handleSubmit} className="space-y-4 p-6 md:col-span-3">
             <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-400">快速预设</label>
+              <div className="mb-2 text-xs font-medium text-[var(--text-secondary)]">快速预设</div>
               <div className="flex flex-wrap gap-1.5">
                 {PRESETS.map((p) => (
                   <button
                     key={p.key}
                     type="button"
                     onClick={() => applyPreset(p.key)}
-                    className={`rounded-lg px-2.5 py-1 text-[11px] font-medium ring-1 transition ${
+                    className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
                       presetKey === p.key
-                        ? 'bg-sky-500/20 text-sky-300 ring-sky-500/40'
-                        : 'bg-slate-800/80 text-slate-300 ring-slate-700 hover:bg-slate-700'
+                        ? 'border-[var(--accent)]/35 bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                        : 'border-[var(--border)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                     }`}
                   >
                     {p.label}
@@ -305,96 +378,153 @@ export function AccountsModal({ accounts, statuses, onUpsert, onDelete, onClose 
 
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="mb-1 block text-xs text-slate-400">账号 ID</label>
+                <label
+                  htmlFor={idInputId}
+                  className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
+                >
+                  账号 ID
+                </label>
                 <input
+                  id={idInputId}
                   value={id}
                   onChange={(e) => setId(e.target.value)}
                   placeholder="例如：qq / work"
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-xs text-slate-100 outline-none focus:border-sky-500"
+                  className={`${INPUT_CLS} font-mono`}
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs text-slate-400">显示名称</label>
+                <label
+                  htmlFor={nameInputId}
+                  className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
+                >
+                  显示名称
+                </label>
                 <input
+                  id={nameInputId}
                   value={displayName}
                   onChange={(e) => setDisplayName(e.target.value)}
                   placeholder="例如：个人 QQ 邮箱"
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-sky-500"
+                  className={INPUT_CLS}
                 />
               </div>
             </div>
 
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="mb-1 block text-xs text-slate-400">邮箱地址</label>
+                <label
+                  htmlFor={addrInputId}
+                  className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
+                >
+                  邮箱地址
+                </label>
                 <input
+                  id={addrInputId}
+                  type="email"
                   value={emailAddr}
                   onChange={(e) => setEmailAddr(e.target.value)}
                   placeholder="alice@example.com"
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-sky-500"
+                  className={INPUT_CLS}
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs text-slate-400">发件人昵称</label>
+                <label
+                  htmlFor={nickInputId}
+                  className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
+                >
+                  发件人昵称
+                </label>
                 <input
+                  id={nickInputId}
                   value={emailName}
                   onChange={(e) => setEmailName(e.target.value)}
                   placeholder="可选"
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-sky-500"
+                  className={INPUT_CLS}
                 />
               </div>
             </div>
 
             {protocol === 'imap_smtp' ? (
               <>
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-3 gap-2.5">
                   <div className="col-span-2">
-                    <label className="mb-1 block text-xs text-slate-400">IMAP 服务器</label>
+                    <label
+                      htmlFor={imapHostId}
+                      className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
+                    >
+                      IMAP 服务器
+                    </label>
                     <input
+                      id={imapHostId}
                       value={imapHost}
                       onChange={(e) => setImapHost(e.target.value)}
                       placeholder="imap.gmail.com"
-                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-xs text-slate-100 outline-none focus:border-sky-500"
+                      className={`${INPUT_CLS} font-mono`}
                     />
                   </div>
                   <div>
-                    <label className="mb-1 block text-xs text-slate-400">端口</label>
+                    <label
+                      htmlFor={imapPortId}
+                      className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
+                    >
+                      端口
+                    </label>
                     <input
+                      id={imapPortId}
+                      inputMode="numeric"
                       value={imapPort}
                       onChange={(e) => setImapPort(e.target.value)}
-                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-xs text-slate-100 outline-none focus:border-sky-500"
+                      className={`${INPUT_CLS} font-mono tabular-nums`}
                     />
                   </div>
                 </div>
 
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-3 gap-2.5">
                   <div>
-                    <label className="mb-1 block text-xs text-slate-400">SMTP 服务器</label>
+                    <label
+                      htmlFor={smtpHostId}
+                      className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
+                    >
+                      SMTP 服务器
+                    </label>
                     <input
+                      id={smtpHostId}
                       value={smtpHost}
                       onChange={(e) => setSmtpHost(e.target.value)}
                       placeholder="smtp.gmail.com"
-                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 outline-none focus:border-sky-500"
+                      className={`${INPUT_CLS} font-mono`}
                     />
                   </div>
                   <div>
-                    <label className="mb-1 block text-xs text-slate-400">端口</label>
+                    <label
+                      htmlFor={smtpPortId}
+                      className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
+                    >
+                      端口
+                    </label>
                     <input
+                      id={smtpPortId}
+                      inputMode="numeric"
                       value={smtpPort}
                       onChange={(e) => setSmtpPort(e.target.value)}
-                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 outline-none focus:border-sky-500"
+                      className={`${INPUT_CLS} font-mono tabular-nums`}
                     />
                   </div>
                   <div>
-                    <label className="mb-1 block text-xs text-slate-400">TLS 模式</label>
+                    <label
+                      htmlFor={smtpSecId}
+                      className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
+                    >
+                      TLS 模式
+                    </label>
                     <select
+                      id={smtpSecId}
                       value={smtpSecurity}
                       onChange={(e) =>
                         setSmtpSecurity(
                           e.target.value as 'implicit_tls' | 'start_tls' | 'plaintext',
                         )
                       }
-                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100 outline-none focus:border-sky-500"
+                      className={INPUT_CLS}
                     >
                       <option value="implicit_tls">Implicit TLS</option>
                       <option value="start_tls">STARTTLS</option>
@@ -405,62 +535,78 @@ export function AccountsModal({ accounts, statuses, onUpsert, onDelete, onClose 
               </>
             ) : (
               <div>
-                <label className="mb-1 block text-xs text-slate-400">JMAP 服务地址</label>
+                <label
+                  htmlFor={jmapUrlId}
+                  className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
+                >
+                  JMAP 服务地址
+                </label>
                 <input
+                  id={jmapUrlId}
                   value={jmapUrl}
                   onChange={(e) => setJmapUrl(e.target.value)}
                   placeholder="https://api.fastmail.com"
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-xs text-slate-100 outline-none focus:border-sky-500"
+                  className={`${INPUT_CLS} font-mono`}
                 />
               </div>
             )}
 
             <div>
-              <label className="mb-1 block text-xs text-slate-400">
+              <label
+                htmlFor={secretId}
+                className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
+              >
                 密码 / 应用专用密码 / 授权码 / API Token
               </label>
               <input
+                id={secretId}
                 type="password"
                 value={secret}
                 onChange={(e) => setSecret(e.target.value)}
                 placeholder="独立写入服务端 0600 文件，不写入 config.toml"
-                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-xs text-slate-100 outline-none focus:border-sky-500"
+                className={`${INPUT_CLS} font-mono`}
               />
             </div>
 
-            <label className="flex items-center gap-2 text-xs text-slate-300">
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-[var(--text-secondary)]">
               <input
                 type="checkbox"
                 checked={syncOnStart}
                 onChange={(e) => setSyncOnStart(e.target.checked)}
-                className="rounded border-slate-600 bg-slate-950 accent-sky-500"
+                className="h-3.5 w-3.5 rounded"
               />
               <span>接入后自动同步最近收件箱（支持本地中文搜索）</span>
             </label>
 
             {error && (
-              <div className="rounded-lg bg-rose-500/10 px-3 py-2 text-xs text-rose-300 ring-1 ring-rose-500/30">
+              <div
+                role="alert"
+                className="rounded-lg border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)]"
+              >
                 {error}
               </div>
             )}
             {success && (
-              <div className="rounded-lg bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300 ring-1 ring-emerald-500/30">
+              <div
+                role="status"
+                className="rounded-lg border border-[var(--success-border)] bg-[var(--success-soft)] px-3 py-2 text-xs text-[var(--success)]"
+              >
                 {success}
               </div>
             )}
 
-            <div className="flex justify-end gap-2 pt-1">
+            <div className="flex justify-end gap-2 border-t border-[var(--border)] pt-4">
               <button
                 type="button"
                 onClick={onClose}
-                className="rounded-lg px-3.5 py-2 text-xs font-medium text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                className="rounded-lg px-3.5 py-2 text-xs font-medium text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 关闭
               </button>
               <button
                 type="submit"
                 disabled={busy}
-                className="rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
+                className="rounded-lg bg-[var(--accent)] px-4 py-2 text-xs font-medium text-white shadow-xs transition hover:bg-[var(--accent-hover)] disabled:opacity-50"
               >
                 {busy ? '保存并连接中...' : '保存并立即接入'}
               </button>
@@ -468,6 +614,6 @@ export function AccountsModal({ accounts, statuses, onUpsert, onDelete, onClose 
           </form>
         </div>
       </div>
-    </div>
+    </ModalDialog>
   );
 }

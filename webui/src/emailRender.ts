@@ -52,7 +52,7 @@ export function sanitizeEmailHtml(
         img.removeAttribute('height');
         img.setAttribute(
           'style',
-          'display:inline-block;padding:2px 8px;border:1px dashed #cbd5e1;border-radius:6px;background:#f8fafc;color:#64748b;font-size:11px;line-height:1.4;white-space:nowrap;',
+          'display:inline-block;padding:2px 8px;border:1px solid #e6e6e1;border-radius:6px;background:#f6f6f4;color:#5c5c57;font-size:11px;line-height:1.4;white-space:nowrap;vertical-align:middle;',
         );
         blockedImageCount += 1;
       }
@@ -86,36 +86,37 @@ export function sanitizeEmailHtml(
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      padding: 24px 28px;
+      padding: clamp(20px, 3vw, 32px) clamp(20px, 3.5vw, 36px);
       background: #ffffff;
-      color: #0f172a;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      color: #141413;
+      font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
       font-size: 14px;
-      line-height: 1.65;
+      line-height: 1.68;
       word-break: break-word;
       overflow-wrap: anywhere;
     }
-    a { color: #0284c7; text-decoration: none; }
+    a { color: #2563eb; text-decoration: none; }
     a:hover { text-decoration: underline; }
     img { max-width: 100%; height: auto; }
     pre, code {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       font-size: 12.5px;
     }
     pre {
-      background: #f1f5f9;
-      border-radius: 8px;
-      padding: 12px 14px;
+      background: #f6f6f4;
+      border: 1px solid #e6e6e1;
+      border-radius: 10px;
+      padding: 14px 16px;
       overflow-x: auto;
     }
     blockquote {
-      margin: 12px 0;
+      margin: 14px 0;
       padding: 6px 0 6px 14px;
-      border-left: 3px solid #cbd5e1;
-      color: #475569;
+      border-left: 3px solid #d4d4cc;
+      color: #5c5c57;
     }
     table { max-width: 100%; border-collapse: collapse; }
-    hr { border: none; border-top: 1px solid #e2e8f0; margin: 16px 0; }
+    hr { border: none; border-top: 1px solid #e6e6e1; margin: 18px 0; }
   </style>
 </head>
 <body>${bodyHtml}</body>

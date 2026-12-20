@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { FileEdit, Send, X } from 'lucide-react';
 import type { AccountSummary, MessageDetail } from '../types';
+import { ModalDialog } from './ModalDialog';
 
 interface Props {
   accounts: AccountSummary[];
@@ -40,6 +41,13 @@ export function ComposeModal({
   onSend,
   onClose,
 }: Props) {
+  const titleId = useId();
+  const fromId = useId();
+  const toId = useId();
+  const ccId = useId();
+  const subjectId = useId();
+  const bodyId = useId();
+
   const initialTo = editDraft
     ? editDraft.summary.to.map((a) => a.address).join(', ')
     : replyTo
@@ -134,32 +142,49 @@ export function ComposeModal({
     }
   };
 
+  const handleBodyKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+      e.preventDefault();
+      if (busy === null) void handleSend();
+    }
+  };
+
   const title = editDraft ? '编辑草稿' : replyTo ? '回复邮件' : '新建邮件';
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-      <div className="flex w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl">
-        <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
-          <div className="text-sm font-medium text-slate-100">
-            {title} · <span className="font-mono text-xs text-sky-400">{accountId}</span>
+    <ModalDialog open onClose={onClose} labelledBy={titleId} maxWidthClass="max-w-2xl">
+      <div className="flex max-h-[88vh] flex-col">
+        <div className="flex items-center justify-between border-b border-[var(--border)] px-6 py-3.5">
+          <div className="flex items-center gap-2">
+            <h2 id={titleId} className="text-sm font-semibold text-[var(--text-primary)]">
+              {title}
+            </h2>
+            <span className="rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--text-secondary)]">
+              {accountId}
+            </span>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+            aria-label="关闭写信窗口"
+            className="rounded-lg p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="space-y-3 p-5">
+        <div className="flex-1 overflow-y-auto px-6 py-3">
           {accounts.length > 1 && (
-            <div className="flex items-center gap-3 border-b border-slate-800 pb-2">
-              <span className="w-12 text-xs text-slate-400">发件人</span>
+            <div className="flex items-center gap-3 border-b border-[var(--border)] py-2.5">
+              <label htmlFor={fromId} className="w-14 shrink-0 text-xs font-medium text-[var(--text-muted)]">
+                发件人
+              </label>
               <select
+                id={fromId}
                 value={accountId}
                 onChange={(e) => setAccountId(e.target.value)}
-                className="flex-1 bg-slate-900 text-sm text-slate-100 outline-none"
+                className="flex-1 bg-transparent text-[13px] text-[var(--text-primary)] outline-none"
               >
                 {accounts.map((acc) => (
                   <option key={acc.id} value={acc.id}>
@@ -169,67 +194,93 @@ export function ComposeModal({
               </select>
             </div>
           )}
-          <div className="flex items-center gap-3 border-b border-slate-800 pb-2">
-            <span className="w-12 text-xs text-slate-400">收件人</span>
+
+          <div className="flex items-center gap-3 border-b border-[var(--border)] py-2.5">
+            <label htmlFor={toId} className="w-14 shrink-0 text-xs font-medium text-[var(--text-muted)]">
+              收件人
+            </label>
             <input
+              id={toId}
+              autoFocus={!replyTo && !editDraft}
               value={to}
               onChange={(e) => setTo(e.target.value)}
               placeholder="bob@example.com（多个用逗号分隔）"
-              className="flex-1 bg-transparent text-sm text-slate-100 outline-none placeholder:text-slate-600"
+              className="flex-1 bg-transparent text-[13px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
             />
           </div>
-          <div className="flex items-center gap-3 border-b border-slate-800 pb-2">
-            <span className="w-12 text-xs text-slate-400">抄送</span>
+
+          <div className="flex items-center gap-3 border-b border-[var(--border)] py-2.5">
+            <label htmlFor={ccId} className="w-14 shrink-0 text-xs font-medium text-[var(--text-muted)]">
+              抄送
+            </label>
             <input
+              id={ccId}
               value={cc}
               onChange={(e) => setCc(e.target.value)}
               placeholder="可选"
-              className="flex-1 bg-transparent text-sm text-slate-100 outline-none placeholder:text-slate-600"
+              className="flex-1 bg-transparent text-[13px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
             />
           </div>
-          <div className="flex items-center gap-3 border-b border-slate-800 pb-2">
-            <span className="w-12 text-xs text-slate-400">主题</span>
+
+          <div className="flex items-center gap-3 border-b border-[var(--border)] py-2.5">
+            <label htmlFor={subjectId} className="w-14 shrink-0 text-xs font-medium text-[var(--text-muted)]">
+              主题
+            </label>
             <input
+              id={subjectId}
               value={subject}
               onChange={(e) => setSubject(e.target.value)}
               placeholder="输入邮件主题"
-              className="flex-1 bg-transparent text-sm text-slate-100 outline-none placeholder:text-slate-600"
+              className="flex-1 bg-transparent text-[13px] font-medium text-[var(--text-primary)] outline-none placeholder:font-normal placeholder:text-[var(--text-muted)]"
             />
           </div>
-          <textarea
-            value={textBody}
-            onChange={(e) => setTextBody(e.target.value)}
-            rows={11}
-            placeholder="输入纯文本正文..."
-            className="w-full resize-none rounded-lg border border-slate-800 bg-slate-950 p-3 text-sm leading-relaxed text-slate-100 outline-none focus:border-sky-500"
-          />
+
+          <div className="pt-3">
+            <label htmlFor={bodyId} className="sr-only">
+              邮件正文
+            </label>
+            <textarea
+              id={bodyId}
+              autoFocus={Boolean(replyTo || editDraft)}
+              value={textBody}
+              onChange={(e) => setTextBody(e.target.value)}
+              onKeyDown={handleBodyKeyDown}
+              placeholder="输入邮件正文…"
+              className="compose-textarea pretty-text resize-none bg-transparent text-[14px] leading-[1.7] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+            />
+          </div>
 
           {error && (
-            <div className="rounded-lg bg-rose-500/10 px-3 py-2 text-xs text-rose-300 ring-1 ring-rose-500/30">
+            <div
+              role="alert"
+              className="mt-3 rounded-lg border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)]"
+            >
               {error}
             </div>
           )}
         </div>
 
-        <div className="flex items-center justify-between border-t border-slate-800 bg-slate-950/40 px-5 py-3">
-          <span className="text-xs text-slate-500">
-            发送会自动生成幂等键并进入 Outbox 双阶段防重发队列
+        <div className="flex items-center justify-between border-t border-[var(--border)] bg-[var(--bg-rail)] px-6 py-3">
+          <span className="text-[11px] text-[var(--text-muted)]">
+            <kbd className="kbd mr-1">⌘</kbd>
+            <kbd className="kbd mr-1.5">↵</kbd>
+            发送 · 自动生成幂等键防重发
           </span>
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={handleDraft}
               disabled={busy !== null}
-              className="flex items-center gap-1.5 rounded-lg border border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-canvas)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-50"
             >
-              <FileEdit className="h-3.5 w-3.5" />
+              <FileEdit className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
               {busy === 'draft' ? '保存中...' : '存草稿'}
             </button>
             <button
               type="button"
               onClick={handleSend}
               disabled={busy !== null}
-              className="flex items-center gap-1.5 rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-4 py-2 text-xs font-medium text-white shadow-xs transition hover:bg-[var(--accent-hover)] disabled:opacity-50"
             >
               <Send className="h-3.5 w-3.5" />
               {busy === 'send' ? '入队中...' : '发送'}
@@ -237,6 +288,6 @@ export function ComposeModal({
           </div>
         </div>
       </div>
-    </div>
+    </ModalDialog>
   );
 }
