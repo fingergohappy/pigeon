@@ -1,0 +1,24 @@
+[Unit]
+Description=Pigeon daemonized native Rust mail engine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/pigeon daemon
+Restart=on-failure
+RestartSec=5
+Environment=RUST_LOG=info
+# 启用用户级临时目录存放 0600 Unix Domain Socket
+Environment=XDG_RUNTIME_DIR=%t
+Environment=XDG_CONFIG_HOME=%h/.config
+Environment=XDG_DATA_HOME=%h/.local/share
+
+# 安全加固（适用于无头 Linux 服务器）
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=%h/.local/share/pigeon %t/pigeon
+
+[Install]
+WantedBy=default.target

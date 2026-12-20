@@ -1,0 +1,47 @@
+# Google Gmail OAuth2 双模式示例（XOAUTH2 IMAP/SMTP + 原生 Gmail REST API）
+# 首次在无头 Linux 授权：
+#   pigeon auth authorize \
+#     --provider google \
+#     --account gmail \
+#     --client-id "YOUR_CLIENT_ID.apps.googleusercontent.com" \
+#     --token-file ~/.config/pigeon/gmail-token.json
+# （也可加 --listen 127.0.0.1:8765 自动捕获本地回调；Client Secret 用 PIGEON_OAUTH_CLIENT_SECRET 传入）
+
+# 模式 A：Gmail IMAP/SMTP + XOAUTH2（支持 IMAP IDLE 实时推送）
+[[accounts]]
+id = "gmail-xoauth2"
+display_name = "Gmail (XOAUTH2)"
+email = { name = "Alice", address = "alice@gmail.com" }
+protocol = "imap_smtp"
+
+[accounts.imap]
+host = "imap.gmail.com"
+port = 993
+tls = true
+
+[accounts.smtp]
+host = "smtp.gmail.com"
+port = 465
+security = "implicit_tls"
+rate_limit_ms = 1000
+
+[accounts.secret]
+kind = "oauth2"
+provider = { type = "google" }
+client_id = "YOUR_CLIENT_ID.apps.googleusercontent.com"
+client_secret_var = "PIGEON_GMAIL_CLIENT_SECRET"
+token_file = "/home/finger/.config/pigeon/gmail-token.json"
+
+# 模式 B：原生 Gmail REST API v1（纯 HTTPS 443，适合防火墙禁用 993/465/587 的服务器）
+# [[accounts]]
+# id = "gmail-api"
+# display_name = "Gmail (REST API)"
+# email = { name = "Alice", address = "alice@gmail.com" }
+# protocol = "gmail_api"
+#
+# [accounts.secret]
+# kind = "oauth2"
+# provider = { type = "google" }
+# client_id = "YOUR_CLIENT_ID.apps.googleusercontent.com"
+# client_secret_var = "PIGEON_GMAIL_CLIENT_SECRET"
+# token_file = "/home/finger/.config/pigeon/gmail-token.json"

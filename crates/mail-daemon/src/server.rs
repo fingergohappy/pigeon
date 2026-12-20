@@ -8,8 +8,11 @@ use std::process;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mail_core::{AccountId, MailError, ProtocolKind, SecretStore};
+use mail_core::{AccountId, MailError, ProtocolKind, SecretStore, SecretValue};
+use mail_gmail::{GmailBackend, GmailConfig};
 use mail_imap::ImapBackend;
+use mail_jmap::{JmapBackend, JmapConfig};
+use mail_oauth::{OAuthClient, OAuthClientConfig};
 use mail_protocol::{
     AccountConnectionState, AccountRuntimeStatus, CodecError, DaemonStatus, Event, EventEnvelope,
     PROTOCOL_VERSION, Request, RequestEnvelope, Response, ResponseEnvelope, RpcError, decode_line,
@@ -26,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, info, warn};
 
+use crate::accounts_config::{AccountConfig, SecretSourceConfig};
 use crate::actor::{ActorRegistry, spawn_account_actor};
 use crate::config::{DaemonConfig, StoreLocation};
 use crate::event_bus::EventBus;
@@ -142,55 +146,191 @@ pub async fn start(config: DaemonConfig) -> Result<DaemonHandle, MailError> {
 
     for acc in &config.accounts {
         store.upsert_account(acc.to_summary()).await?;
-        if acc.protocol != ProtocolKind::ImapSmtp {
+        let outcome = start_account_backend(
+            acc,
+            &secret_store,
+            &store,
+            &event_bus,
+            &shutdown,
+            &tracker,
+            &mut handles,
+            &mut sender_entries,
+        )
+        .await;
+        if let Err(err) = outcome {
+            warn!(account = %acc.id, error = %err, "account stays offline");
             offline_errors.push(AccountRuntimeStatus {
                 account: acc.id.clone(),
                 state: AccountConnectionState::Error,
-                last_error: Some(format!("protocol {:?} not implemented yet", acc.protocol)),
+                last_error: Some(err.to_string()),
             });
-            continue;
-        }
-        match secret_store.get_secret(&acc.id) {
-            Ok(Some(secret)) => {
-                if let Some(smtp_cfg) = acc.to_smtp_config(SmtpAuthMethod::Password) {
-                    let rate_limit = Duration::from_millis(smtp_cfg.rate_limit_ms);
-                    let sender = Arc::new(SmtpSender::new(smtp_cfg, secret.clone()));
-                    sender_entries
-                        .insert(acc.id.clone(), AccountSenderEntry { sender, rate_limit });
-                }
-                let backend = ImapBackend::new(acc.id.clone(), acc.to_imap_config(), secret);
-                let handle = spawn_account_actor(
-                    acc.id.clone(),
-                    backend,
-                    store.clone(),
-                    event_bus.clone(),
-                    shutdown.clone(),
-                    &tracker,
-                );
-                handles.insert(acc.id.clone(), handle);
-            }
-            Ok(None) => {
-                warn!(account = %acc.id, "secret missing; account stays offline");
-                offline_errors.push(AccountRuntimeStatus {
-                    account: acc.id.clone(),
-                    state: AccountConnectionState::Error,
-                    last_error: Some("secret not found".to_owned()),
-                });
-            }
-            Err(err) => {
-                warn!(account = %acc.id, error = %err, "failed to load secret; account stays offline");
-                offline_errors.push(AccountRuntimeStatus {
-                    account: acc.id.clone(),
-                    state: AccountConnectionState::Error,
-                    last_error: Some(err.to_string()),
-                });
-            }
         }
     }
 
     let actors = ActorRegistry::new(handles, offline_errors);
     let senders = SenderRegistry::new(sender_entries);
     start_inner(config, store, event_bus, shutdown, tracker, actors, senders).await
+}
+
+/// 按账号协议（`imap_smtp` / `gmail_api` / `jmap`）与凭证类型（密码 / `OAuth2`）拉起 Actor 与 Sender。
+#[allow(clippy::too_many_arguments)]
+async fn start_account_backend(
+    acc: &AccountConfig,
+    secret_store: &MultiBackendSecretStore,
+    store: &AsyncMailStore,
+    event_bus: &EventBus,
+    shutdown: &CancellationToken,
+    tracker: &TaskTracker,
+    handles: &mut HashMap<AccountId, crate::actor::AccountHandle>,
+    sender_entries: &mut HashMap<AccountId, AccountSenderEntry>,
+) -> Result<(), MailError> {
+    match acc.protocol {
+        ProtocolKind::ImapSmtp => {
+            let imap_cfg = acc
+                .to_imap_config()
+                .ok_or_else(|| MailError::InvalidInput {
+                    field: "accounts.imap",
+                    reason: format!("account `{}` requires [accounts.imap]", acc.id),
+                })?;
+            let (secret, is_oauth) = resolve_account_secret(acc, secret_store).await?;
+            let auth_method = if is_oauth {
+                SmtpAuthMethod::XOAuth2
+            } else {
+                SmtpAuthMethod::Password
+            };
+            if let Some(smtp_cfg) = acc.to_smtp_config(auth_method) {
+                let rate_limit = Duration::from_millis(smtp_cfg.rate_limit_ms);
+                let sender = Arc::new(SmtpSender::new(smtp_cfg, secret.clone()));
+                sender_entries.insert(acc.id.clone(), AccountSenderEntry { sender, rate_limit });
+            }
+            let backend = if is_oauth {
+                ImapBackend::new_with_xoauth2(acc.id.clone(), imap_cfg, secret)
+            } else {
+                ImapBackend::new(acc.id.clone(), imap_cfg, secret)
+            };
+            let handle = spawn_account_actor(
+                acc.id.clone(),
+                backend,
+                store.clone(),
+                event_bus.clone(),
+                shutdown.clone(),
+                tracker,
+            );
+            handles.insert(acc.id.clone(), handle);
+            Ok(())
+        }
+        ProtocolKind::GmailApi => {
+            let backend = build_gmail_backend(acc)?;
+            let sender = Arc::new(backend.clone());
+            sender_entries.insert(
+                acc.id.clone(),
+                AccountSenderEntry {
+                    sender,
+                    rate_limit: Duration::from_millis(500),
+                },
+            );
+            let handle = spawn_account_actor(
+                acc.id.clone(),
+                backend,
+                store.clone(),
+                event_bus.clone(),
+                shutdown.clone(),
+                tracker,
+            );
+            handles.insert(acc.id.clone(), handle);
+            Ok(())
+        }
+        ProtocolKind::Jmap => {
+            let jmap_cfg = acc.jmap.as_ref().ok_or_else(|| MailError::InvalidInput {
+                field: "accounts.jmap",
+                reason: format!("jmap account `{}` requires [accounts.jmap]", acc.id),
+            })?;
+            let (token, _) = resolve_account_secret(acc, secret_store).await?;
+            let backend = JmapBackend::new(JmapConfig {
+                server_url: jmap_cfg.server_url.clone(),
+                token,
+            })?;
+            let handle = spawn_account_actor(
+                acc.id.clone(),
+                backend,
+                store.clone(),
+                event_bus.clone(),
+                shutdown.clone(),
+                tracker,
+            );
+            handles.insert(acc.id.clone(), handle);
+            Ok(())
+        }
+        ProtocolKind::MicrosoftGraph => Err(MailError::InvalidInput {
+            field: "protocol",
+            reason: format!(
+                "account `{}`: Microsoft Graph REST not implemented yet; use imap_smtp + oauth2 (XOAUTH2)",
+                acc.id
+            ),
+        }),
+    }
+}
+
+/// 根据账号 `OAuth2` 配置构建 [`GmailBackend`]。
+fn build_gmail_backend(acc: &AccountConfig) -> Result<GmailBackend, MailError> {
+    let SecretSourceConfig::OAuth2 {
+        provider,
+        client_id,
+        client_secret_var,
+        token_file,
+    } = &acc.secret
+    else {
+        return Err(MailError::InvalidInput {
+            field: "accounts.secret",
+            reason: format!("gmail_api account `{}` requires oauth2 secret", acc.id),
+        });
+    };
+    let oauth = build_oauth_client(provider.clone(), client_id, client_secret_var.as_deref())?;
+    let gmail_cfg = GmailConfig::new(acc.id.clone(), acc.email.clone(), token_file.clone());
+    GmailBackend::new(gmail_cfg, oauth)
+}
+
+/// 解析账号凭证并返回 `(SecretValue, 是否为 OAuth2 token)`；`OAuth2` 过期时自动静默刷新。
+async fn resolve_account_secret(
+    acc: &AccountConfig,
+    secret_store: &MultiBackendSecretStore,
+) -> Result<(SecretValue, bool), MailError> {
+    if let SecretSourceConfig::OAuth2 {
+        provider,
+        client_id,
+        client_secret_var,
+        token_file,
+    } = &acc.secret
+    {
+        let oauth = build_oauth_client(provider.clone(), client_id, client_secret_var.as_deref())?;
+        let token = oauth.get_valid_access_token(&acc.id, token_file).await?;
+        return Ok((token, true));
+    }
+
+    let secret = secret_store
+        .get_secret(&acc.id)?
+        .ok_or_else(|| MailError::AuthFailed {
+            account: acc.id.clone(),
+            reason: "secret not found".to_owned(),
+        })?;
+    Ok((secret, false))
+}
+
+/// 构造 `OAuthClient`（可选从环境变量读取 `client_secret`，不在配置文件中存明文）。
+fn build_oauth_client(
+    provider: mail_oauth::OAuthProvider,
+    client_id: &str,
+    client_secret_var: Option<&str>,
+) -> Result<OAuthClient, MailError> {
+    let client_secret = client_secret_var
+        .and_then(|var| std::env::var(var).ok())
+        .filter(|v| !v.is_empty())
+        .map(SecretValue::new);
+    OAuthClient::new(OAuthClientConfig {
+        provider,
+        client_id: client_id.to_owned(),
+        client_secret,
+    })
 }
 
 /// 允许集成测试注入自定义的 `AccountHandle`（如内存 `FakeMailBackend`），跳过真实网络。

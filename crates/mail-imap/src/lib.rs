@@ -6,7 +6,7 @@ pub mod draft;
 pub mod parser;
 pub mod special_use;
 
-pub use client::ImapBackend;
+pub use client::{ImapAuth, ImapBackend};
 pub use config::{ImapConfig, ImapSecurity};
 pub use draft::build_raw_draft;
 pub use parser::{map_imap_flag, parse_raw_message};

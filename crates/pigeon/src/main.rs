@@ -1,18 +1,22 @@
-//! Pigeon 单二进制入口：`pigeon daemon` 启动常驻引擎，其余子命令作为极薄 CLI 运行。
+//! Pigeon 单二进制入口：`pigeon daemon` 启动常驻引擎，`pigeon auth` 完成无头 `OAuth2` 授权，其余子命令为极薄 CLI。
 
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use mail_cli::{CliError, ClientCommand};
+use mail_core::{AccountId, MailError, SecretValue};
 use mail_daemon::{
     DEFAULT_EVENT_BUS_CAPACITY, DaemonConfig, StoreLocation, default_config_path,
     load_config_or_default,
 };
+use mail_oauth::{OAuthClient, OAuthClientConfig, OAuthProvider, PkceChallenge};
 use mail_protocol::default_socket_path;
 use mail_store::default_db_path;
 use serde_json::json;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
 /// 顶层命令行参数（由 `clap` 在编译期自动生成解析与 `--help` 文本）。
@@ -24,8 +28,6 @@ use tracing_subscriber::EnvFilter;
 )]
 struct Cli {
     /// Unix Domain Socket 路径（也可通过环境变量 `PIGEON_SOCKET` 指定）。
-    ///
-    /// `global = true` 表示 `--socket` 既可以写在子命令前，也可以写在子命令后。
     #[arg(long, global = true, env = "PIGEON_SOCKET")]
     socket: Option<PathBuf>,
 
@@ -37,7 +39,7 @@ struct Cli {
     command: TopCommand,
 }
 
-/// 顶层子命令：单二进制双模式分流入口。
+/// 顶层子命令：单二进制多模式分流入口。
 #[derive(Debug, Subcommand)]
 enum TopCommand {
     /// 启动常驻邮件引擎守护进程（`pigeon daemon`）。
@@ -52,20 +54,54 @@ enum TopCommand {
         #[arg(long, env = "PIGEON_CONFIG")]
         config: Option<PathBuf>,
     },
+    /// 无头 Linux / 桌面端 `OAuth2` 授权引导工具（Google Gmail / Microsoft 365）。
+    Auth {
+        #[command(subcommand)]
+        action: AuthCommand,
+    },
     /// 极薄客户端子命令。
-    ///
-    /// `#[command(flatten)]` 会把 `ClientCommand` 里的 `ping`、`status`、`watch` 等
-    /// 扁平合并到顶层，用户直接敲 `pigeon ping` 而不是 `pigeon client ping`。
     #[command(flatten)]
     Client(ClientCommand),
 }
 
-/// 初始化 Daemon 结构化日志订阅器。
-///
-/// 日志级别优先读取环境变量 `RUST_LOG`（如 `RUST_LOG=debug`），未设置时默认 `info`。
+/// `OAuth2` 授权引导子命令。
+#[derive(Debug, Subcommand)]
+enum AuthCommand {
+    /// 执行 PKCE (`S256`) 授权流程并把 Token 以 `0600` 权限落盘。
+    Authorize {
+        /// 目标服务商（`google` 或 `microsoft`）。
+        #[arg(long, value_enum)]
+        provider: AuthProviderArg,
+        /// 账号 ID（仅用于错误归属）。
+        #[arg(long, default_value = "default")]
+        account: String,
+        /// OAuth 应用 Client ID。
+        #[arg(long)]
+        client_id: String,
+        /// 可选 OAuth Client Secret（也可用环境变量 `PIGEON_OAUTH_CLIENT_SECRET` 传入）。
+        #[arg(long, env = "PIGEON_OAUTH_CLIENT_SECRET")]
+        client_secret: Option<String>,
+        /// Token 持久化文件路径（强制 `0600`）。
+        #[arg(long)]
+        token_file: PathBuf,
+        /// OAuth 回调地址（默认本地回环 `http://127.0.0.1:8765/callback`）。
+        #[arg(long, default_value = "http://127.0.0.1:8765/callback")]
+        redirect_uri: String,
+        /// 若指定（如 `127.0.0.1:8765`），自动启动本地临时 HTTP 监听捕获回调 `code`；否则提示手动粘贴。
+        #[arg(long)]
+        listen: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum AuthProviderArg {
+    Google,
+    Microsoft,
+}
+
+/// 初始化 Daemon 结构化日志订阅器（严格写 `stderr`，保证 `stdout` 纯净）。
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    // 日志严格写入 stderr，保证 stdout 纯净可供脚本与 AI Agent 解析 JSON。
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(io::stderr)
@@ -73,12 +109,16 @@ fn init_tracing() {
         .try_init();
 }
 
+/// 全局安装纯 Rust `ring` TLS provider，供 `rustls` / `reqwest` / `lettre` 统一复用。
+fn install_tls_provider() {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 /// 程序入口。
-///
-/// `#[tokio::main]` 会在编译期自动生成 Tokio 多线程异步运行时，
-/// 让我们能直接写 `async fn main()` 并用 `.await` 调用 Daemon 和 CLI。
 #[tokio::main]
 async fn main() -> ExitCode {
+    install_tls_provider();
     let cli = Cli::parse();
     let socket_path = cli.socket.unwrap_or_else(default_socket_path);
     let json = cli.json;
@@ -89,7 +129,6 @@ async fn main() -> ExitCode {
             db,
             config,
         } => {
-            // 仅在 daemon 模式下初始化 tracing，让极薄 CLI 启动更快、零额外输出。
             init_tracing();
             let config_path = config.unwrap_or_else(default_config_path);
             let parsed = match load_config_or_default(&config_path) {
@@ -113,18 +152,126 @@ async fn main() -> ExitCode {
                 }
             }
         }
+        TopCommand::Auth { action } => match handle_auth(action).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                emit_daemon_error(&err, json);
+                ExitCode::from(err.exit_code())
+            }
+        },
         TopCommand::Client(cmd) => match mail_cli::execute(socket_path, json, cmd).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 emit_cli_error(&err, json);
-                // 按领域错误返回语义化退出码（如 Daemon 未启动返回 6）。
                 ExitCode::from(err.exit_code())
             }
         },
     }
 }
 
-/// 将 CLI 客户端错误输出到 `stderr`（`--json` 模式下输出结构化 JSON）。
+/// 执行无头 Linux / 桌面端通用 `OAuth2` PKCE 授权引导。
+async fn handle_auth(action: AuthCommand) -> Result<(), MailError> {
+    let AuthCommand::Authorize {
+        provider,
+        account,
+        client_id,
+        client_secret,
+        token_file,
+        redirect_uri,
+        listen,
+    } = action;
+
+    let account_id = AccountId::new(account)?;
+    let oauth_provider = match provider {
+        AuthProviderArg::Google => OAuthProvider::Google,
+        AuthProviderArg::Microsoft => OAuthProvider::Microsoft,
+    };
+    let oauth = OAuthClient::new(OAuthClientConfig {
+        provider: oauth_provider,
+        client_id,
+        client_secret: client_secret.map(SecretValue::new),
+    })?;
+
+    let pkce = PkceChallenge::generate()?;
+    let state = format!("pigeon-{}", std::process::id());
+    let auth_url = oauth.build_authorize_url(&redirect_uri, &state, &pkce)?;
+
+    eprintln!("请在任意浏览器打开以下链接完成授权：\n\n  {auth_url}\n");
+
+    let code = if let Some(bind_addr) = listen {
+        wait_for_callback_code(&bind_addr).await?
+    } else {
+        eprint!("授权完成后，粘贴回调 URL 或其中的 code 参数并回车: ");
+        let _ = io::stderr().flush();
+        let mut line = String::new();
+        io::stdin()
+            .lock()
+            .read_line(&mut line)
+            .map_err(|err| MailError::Internal(format!("failed to read stdin: {err}")))?;
+        extract_code_from_input(line.trim())?
+    };
+
+    let token_set = oauth
+        .exchange_code(&account_id, &code, &redirect_uri, &pkce.verifier)
+        .await?;
+    token_set.save_to_file(&token_file)?;
+    println!(
+        "OAuth2 token saved with 0600 permissions to {}",
+        token_file.display()
+    );
+    Ok(())
+}
+
+/// 启动临时本地 HTTP 服务接住 OAuth 回调里的 `code` 参数。
+async fn wait_for_callback_code(bind_addr: &str) -> Result<String, MailError> {
+    let listener = TcpListener::bind(bind_addr)
+        .await
+        .map_err(|err| MailError::Internal(format!("failed to listen on `{bind_addr}`: {err}")))?;
+    eprintln!("等待回调 http://{bind_addr} ...");
+    let (stream, _) = listener
+        .accept()
+        .await
+        .map_err(|err| MailError::Internal(format!("callback accept failed: {err}")))?;
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut request_line = String::new();
+    let _ = reader
+        .read_line(&mut request_line)
+        .await
+        .map_err(|err| MailError::Internal(format!("callback read failed: {err}")))?;
+
+    let target = request_line.split_whitespace().nth(1).unwrap_or("/");
+    let full = format!("http://localhost{target}");
+    let code = extract_code_from_input(&full)?;
+
+    let body =
+        "<html><body><h2>Pigeon authorization complete. You may close this tab.</h2></body></html>";
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = write_half.write_all(resp.as_bytes()).await;
+    let _ = write_half.flush().await;
+    Ok(code)
+}
+
+/// 从完整回调 URL 或裸 `code` 字符串中提取授权码。
+fn extract_code_from_input(input: &str) -> Result<String, MailError> {
+    if input.is_empty() {
+        return Err(MailError::InvalidInput {
+            field: "oauth.code",
+            reason: "empty authorization code".to_owned(),
+        });
+    }
+    if let Ok(parsed) = url::Url::parse(input)
+        && let Some((_, code)) = parsed.query_pairs().find(|(k, _)| k == "code")
+    {
+        return Ok(code.into_owned());
+    }
+    Ok(input.to_owned())
+}
+
+/// 将 CLI 客户端错误输出到 `stderr`。
 fn emit_cli_error(err: &CliError, json: bool) {
     let mut stderr = io::stderr().lock();
     if json {
@@ -134,8 +281,8 @@ fn emit_cli_error(err: &CliError, json: bool) {
     }
 }
 
-/// 将 Daemon 启动/运行错误输出到 `stderr`（`--json` 模式下输出结构化 JSON）。
-fn emit_daemon_error(err: &mail_core::MailError, json: bool) {
+/// 将 Daemon / Auth 错误输出到 `stderr`。
+fn emit_daemon_error(err: &MailError, json: bool) {
     let mut stderr = io::stderr().lock();
     if json {
         let payload = json!({

@@ -47,6 +47,11 @@ impl SecretStore for MultiBackendSecretStore {
             SecretSourceConfig::Command { program, args } => {
                 read_command_secret(account, program, args)
             }
+            SecretSourceConfig::OAuth2 { token_file, .. } => {
+                // 同步 SecretStore trait 仅读取当前 token；完整自动续期由 Daemon 启动处的 OAuthClient 负责。
+                let token_set = mail_oauth::OAuthTokenSet::load_from_file(account, token_file)?;
+                Ok(Some(token_set.access_token))
+            }
         }
     }
 

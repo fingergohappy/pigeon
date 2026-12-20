@@ -6,6 +6,9 @@ members = [
     "crates/mail-store",
     "crates/mail-imap",
     "crates/mail-smtp",
+    "crates/mail-oauth",
+    "crates/mail-gmail",
+    "crates/mail-jmap",
     "crates/mail-daemon",
     "crates/mail-cli",
     "crates/pigeon",
@@ -23,11 +26,13 @@ clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "pool", "hostname", "builder", "tokio1-rustls-tls"] }
 mail-parser = { version = "1", features = ["full_encoding"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "form", "query", "http2"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["logging", "std", "tls12", "ring"] }
 rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 thiserror = "2"
 time = { version = "0.3", features = ["serde", "formatting", "parsing"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "signal", "time", "macros"] }
@@ -36,12 +41,16 @@ tokio-util = { version = "0.7", features = ["rt"] }
 toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
 webpki-roots = "1"
 mail-core = { path = "crates/mail-core" }
 mail-protocol = { path = "crates/mail-protocol" }
 mail-store = { path = "crates/mail-store" }
 mail-imap = { path = "crates/mail-imap" }
 mail-smtp = { path = "crates/mail-smtp" }
+mail-oauth = { path = "crates/mail-oauth" }
+mail-gmail = { path = "crates/mail-gmail" }
+mail-jmap = { path = "crates/mail-jmap" }
 mail-daemon = { path = "crates/mail-daemon" }
 mail-cli = { path = "crates/mail-cli" }
 
@@ -54,3 +63,9 @@ pedantic = { level = "warn", priority = -1 }
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

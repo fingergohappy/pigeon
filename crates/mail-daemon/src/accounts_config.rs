@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use mail_core::{AccountId, AccountSummary, EmailAddress, MailError, ProtocolKind};
 use mail_imap::{ImapConfig, ImapSecurity};
+use mail_oauth::OAuthProvider;
 use mail_smtp::{SmtpAuthMethod, SmtpConfig, SmtpSecurity};
 use serde::{Deserialize, Serialize};
 
@@ -49,12 +50,22 @@ pub struct AccountConfig {
     /// 协议类型（当前 M3 优先支持 `imap_smtp`）。
     #[serde(default = "default_protocol")]
     pub protocol: ProtocolKind,
-    /// IMAP 服务器连接参数。
-    pub imap: ImapAccountConfig,
+    /// IMAP 服务器连接参数（`protocol = "imap_smtp"` 时使用）。
+    #[serde(default)]
+    pub imap: Option<ImapAccountConfig>,
     /// 可选 SMTP 发信参数（未配置时仍可收信与写草稿）。
     pub smtp: Option<SmtpAccountConfig>,
+    /// 可选 JMAP 服务参数（`protocol = "jmap"` 时使用）。
+    pub jmap: Option<JmapAccountConfig>,
     /// 跨平台凭证来源描述（无明文密码）。
     pub secret: SecretSourceConfig,
+}
+
+/// TOML 中的 JMAP 服务参数。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JmapAccountConfig {
+    /// JMAP 服务根 URL（如 `https://api.fastmail.com`）。
+    pub server_url: String,
 }
 
 impl AccountConfig {
@@ -69,26 +80,26 @@ impl AccountConfig {
         }
     }
 
-    /// 转为 `mail-imap` 所需的 [`ImapConfig`]。
+    /// 转为 `mail-imap` 所需的 [`ImapConfig`]（若未配置 `[accounts.imap]` 则返回 `None`）。
     #[must_use]
-    pub fn to_imap_config(&self) -> ImapConfig {
-        let username = self
-            .imap
+    pub fn to_imap_config(&self) -> Option<ImapConfig> {
+        let imap = self.imap.as_ref()?;
+        let username = imap
             .username
             .clone()
             .unwrap_or_else(|| self.email.address().to_owned());
-        ImapConfig {
-            host: self.imap.host.clone(),
-            port: self.imap.port,
+        Some(ImapConfig {
+            host: imap.host.clone(),
+            port: imap.port,
             username,
             email: self.email.clone(),
-            security: if self.imap.tls {
+            security: if imap.tls {
                 ImapSecurity::Tls
             } else {
                 ImapSecurity::Plaintext
             },
-            connect_timeout_secs: self.imap.connect_timeout_secs,
-        }
+            connect_timeout_secs: imap.connect_timeout_secs,
+        })
     }
 
     /// 若配置了 `[accounts.smtp]`，则转为 `mail-smtp` 所需的 [`SmtpConfig`]。
@@ -172,6 +183,17 @@ pub enum SecretSourceConfig {
         /// 参数列表。
         #[serde(default)]
         args: Vec<String>,
+    },
+    /// `OAuth2` 凭证（Google Gmail / Microsoft 365 / Custom），由 Daemon 自动静默续期。
+    OAuth2 {
+        /// 服务商配置。
+        provider: OAuthProvider,
+        /// OAuth 应用 Client ID。
+        client_id: String,
+        /// 可选保存 Client Secret 的环境变量名。
+        client_secret_var: Option<String>,
+        /// 强制 `0600` 权限的 Token 持久化文件路径。
+        token_file: PathBuf,
     },
 }
 

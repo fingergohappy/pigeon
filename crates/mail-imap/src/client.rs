@@ -34,22 +34,59 @@ enum ImapSession {
     Plain(Box<Session<TcpStream>>),
 }
 
+/// IMAP 认证方式（静态密码 / App Password 或 Google/Microsoft `OAuth2` `XOAUTH2`）。
+#[derive(Clone)]
+pub enum ImapAuth {
+    /// 传统 `LOGIN` 密码 / App Password。
+    Password(SecretValue),
+    /// `AUTHENTICATE XOAUTH2`（传入 `OAuth2` `access_token`）。
+    XOAuth2(SecretValue),
+}
+
+/// 实现 `async_imap::Authenticator` 的 `XOAUTH2` SASL 认证器。
+struct XOAuth2Authenticator {
+    payload: String,
+}
+
+impl async_imap::Authenticator for XOAuth2Authenticator {
+    type Response = String;
+
+    fn process(&mut self, _data: &[u8]) -> Self::Response {
+        self.payload.clone()
+    }
+}
+
 /// 实现 [`MailBackend`] 的纯原生异步 IMAP 客户端。
 pub struct ImapBackend {
     account_id: AccountId,
     config: ImapConfig,
-    secret: SecretValue,
+    auth: ImapAuth,
     session: Option<ImapSession>,
 }
 
 impl ImapBackend {
-    /// 创建 IMAP 后端实例（采用懒连接，首次调用业务方法时才真正建连并认证）。
+    /// 使用密码 / App Password 创建 IMAP 后端实例（懒连接）。
     #[must_use]
     pub fn new(account_id: AccountId, config: ImapConfig, secret: SecretValue) -> Self {
         Self {
             account_id,
             config,
-            secret,
+            auth: ImapAuth::Password(secret),
+            session: None,
+        }
+    }
+
+    /// 使用 `OAuth2` `access_token`（`AUTHENTICATE XOAUTH2`）创建 IMAP 后端实例。
+    #[must_use]
+    pub fn new_with_xoauth2(
+        account_id: AccountId,
+        config: ImapConfig,
+        access_token: SecretValue,
+    ) -> Self {
+        Self {
+            account_id,
+            config,
+            auth: ImapAuth::XOAuth2(access_token),
             session: None,
         }
     }
@@ -112,13 +149,13 @@ impl ImapBackend {
                             protocol: "imap",
                             reason: format!("failed to read server greeting: {err}"),
                         })?;
-                let session = client
-                    .login(&self.config.username, self.secret.expose())
-                    .await
-                    .map_err(|(err, _)| MailError::AuthFailed {
-                        account: self.account_id.clone(),
-                        reason: err.to_string(),
-                    })?;
+                let session = authenticate_client(
+                    client,
+                    &self.account_id,
+                    &self.config.username,
+                    &self.auth,
+                )
+                .await?;
                 info!(account = %self.account_id, host = %self.config.host, "imap TLS login ok");
                 Ok(ImapSession::Tls(Box::new(session)))
             }
@@ -132,13 +169,13 @@ impl ImapBackend {
                             protocol: "imap",
                             reason: format!("failed to read server greeting: {err}"),
                         })?;
-                let session = client
-                    .login(&self.config.username, self.secret.expose())
-                    .await
-                    .map_err(|(err, _)| MailError::AuthFailed {
-                        account: self.account_id.clone(),
-                        reason: err.to_string(),
-                    })?;
+                let session = authenticate_client(
+                    client,
+                    &self.account_id,
+                    &self.config.username,
+                    &self.auth,
+                )
+                .await?;
                 info!(account = %self.account_id, host = %self.config.host, "imap plaintext login ok");
                 Ok(ImapSession::Plain(Box::new(session)))
             }
@@ -349,6 +386,41 @@ impl MailBackend for ImapBackend {
             self.reset_session();
         }
         res
+    }
+}
+
+/// 按认证模式执行 `LOGIN` 或 `AUTHENTICATE XOAUTH2`（同时复用在 TLS 与 Plain 流上）。
+async fn authenticate_client<T>(
+    client: async_imap::Client<T>,
+    account_id: &AccountId,
+    username: &str,
+    auth: &ImapAuth,
+) -> Result<Session<T>, MailError>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    match auth {
+        ImapAuth::Password(secret) => {
+            client
+                .login(username, secret.expose())
+                .await
+                .map_err(|(err, _)| MailError::AuthFailed {
+                    account: account_id.clone(),
+                    reason: err.to_string(),
+                })
+        }
+        ImapAuth::XOAuth2(token) => {
+            let authenticator = XOAuth2Authenticator {
+                payload: format!("user={username}\x01auth=Bearer {}\x01\x01", token.expose()),
+            };
+            client
+                .authenticate("XOAUTH2", authenticator)
+                .await
+                .map_err(|(err, _)| MailError::AuthFailed {
+                    account: account_id.clone(),
+                    reason: format!("XOAUTH2 auth failed: {err}"),
+                })
+        }
     }
 }
 

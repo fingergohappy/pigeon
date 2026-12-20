@@ -10,8 +10,8 @@ pub mod secret_store;
 pub mod server;
 
 pub use accounts_config::{
-    AccountConfig, ImapAccountConfig, PigeonConfig, SecretSourceConfig, SmtpAccountConfig,
-    default_config_path, load_config_or_default, parse_config_toml,
+    AccountConfig, ImapAccountConfig, JmapAccountConfig, PigeonConfig, SecretSourceConfig,
+    SmtpAccountConfig, default_config_path, load_config_or_default, parse_config_toml,
 };
 pub use actor::{
     AccountHandle, ActorOptions, ActorRegistry, spawn_account_actor,
@@ -387,8 +387,8 @@ var = "PIGEON_TEST_UNUSED_VAR"
 "#;
         let parsed = parse_config_toml(raw_toml).unwrap();
         assert_eq!(parsed.accounts.len(), 1);
-        assert_eq!(parsed.accounts[0].imap.port, 993);
-        assert!(parsed.accounts[0].imap.tls);
+        assert_eq!(parsed.accounts[0].imap.as_ref().unwrap().port, 993);
+        assert!(parsed.accounts[0].imap.as_ref().unwrap().tls);
 
         let pid = std::process::id();
         let secret_file = PathBuf::from(format!("/tmp/pigeon-secret-t-{pid}.txt"));

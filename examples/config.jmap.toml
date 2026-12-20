@@ -1,0 +1,14 @@
+# JMAP (RFC 8620/8621) 示例（适用于 Fastmail / Stalwart / Cyrus）
+
+[[accounts]]
+id = "fastmail"
+display_name = "Fastmail JMAP"
+email = { name = "Alice", address = "alice@fastmail.com" }
+protocol = "jmap"
+
+[accounts.jmap]
+server_url = "https://api.fastmail.com"
+
+[accounts.secret]
+kind = "env"
+var = "PIGEON_FASTMAIL_TOKEN"

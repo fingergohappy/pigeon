@@ -74,7 +74,9 @@
 | `crates/mail-store` | ✅ M2 | 本地缓存与持久化：SQLite (WAL + FTS5 全文检索)、Schema 迁移、同步游标（`UIDVALIDITY`/`UIDNEXT`/`MODSEQ`）、Outbox 状态机与专用 DB 线程 | `rusqlite` (`bundled`), `tokio` (`mpsc`/`oneshot`) |
 | `crates/mail-imap` | ✅ M3 | 全异步 IMAP 客户端（纯 `rustls` + `ring`）、RFC 6154 `SPECIAL-USE`、原位 `\Draft \Seen` 写入、MIME 构造与解析；M5 接入 `IMAP IDLE` 与 `CONDSTORE` | `async-imap`, `rustls`, `mail-parser` |
 | `crates/mail-smtp` | ✅ M4 | 全异步 SMTP 传输（`lettre` 纯 `rustls`，465/587）、完整 MIME/附件/线程回复构造与群发模板展开 | `lettre`, `rustls` |
-| `crates/mail-jmap` | ⬜ M6 | JMAP (RFC 8620/8621) 原生异步实现（后续扩展） | `reqwest` (`rustls`) / SSE EventSource |
+| `crates/mail-oauth` | ✅ M6 | Google / Microsoft / Custom OAuth2、纯 Rust PKCE (`S256`)、`XOAUTH2` SASL 构造与 `0600` Token 自动续期 | `reqwest`, `sha2`, `url` |
+| `crates/mail-gmail` | ✅ M6 | 原生 Gmail REST API v1 后端（纯 HTTPS 443，Label 映射、raw 收发、草稿与移动） | `reqwest`, `mail-imap`, `mail-oauth` |
+| `crates/mail-jmap` | ✅ M6 | JMAP (RFC 8620/8621) 原生异步实现（Session 发现、Mailbox/get、Email/set 草稿） | `reqwest`, `serde_json` |
 
 ### 关键架构决策
 
@@ -114,7 +116,7 @@
 | **M3 账号配置与 IMAP 收信** | ✅ `m3` | TOML 配置 + 跨平台 `SecretStore`（`env` / `0600` 文件 / `command`）+ `AccountActor` + `mail-imap`（RFC 6154、目录/列表/正文、移动、原位 `\Draft \Seen` 草稿）+ CLI 全命令 | Actor 并发模型（`mpsc` + `oneshot` + `watch`）、`&mut self` 无锁独占连接、`rustls`、`mail-parser` MIME 解析 | `accounts_config.rs` → `secret_store.rs` → `actor.rs` → `mail-imap/src/draft.rs` → `mail-imap/src/client.rs` |
 | **M4 SMTP 发信与幂等队列** | ✅ `m4` | `mail-smtp`（`lettre` 隐式 TLS `465` / STARTTLS `587`、MIME/附件、线程头 `In-Reply-To`/`References`）+ Outbox Worker 幂等执行 + `--save-to` + 群发限速断点续发 + CLI `send`/`reply`/`bulk-send` | 后台 Worker 调度、`DynSender` 抽象、幂等状态机流转、限速 | `mail-smtp/src/reply.rs` → `merge.rs` → `client.rs` → `outbox_worker.rs` |
 | **M5 实时推送与断线自愈** | ✅ `m5` | `IMAP IDLE` 接通 `EventBus`（`watch --json` 推送真实新邮件）+ 心跳 `NOOP` 防半开假死 + 指数退避重连与 `UIDVALIDITY` 游标对账 | 复杂 `tokio::select!` 状态机、`Option::take()` 所有权流转、指数退避 | `backoff.rs` → `actor.rs` → `mail-imap/src/client.rs` |
-| **M6 OAuth2 / 多协议与 Linux 发布** | ⬜ `m6` | Google / Microsoft OAuth2（`XOAUTH2` + `refresh_token` 自动续期 + 无头授权引导 CLI）+ JMAP / Gmail REST API / Microsoft Graph API 后端 + `systemd` unit 部署示例 + Release LTO 优化与 Linux 交叉编译发布 | OAuth2 续期状态机、零成本多后端抽象（`MailBackend`）、打包优化 | 待 M6 完成后补齐 |
+| **M6 OAuth2 / 多协议与 Linux 发布** | ✅ `m6` | Google / Microsoft OAuth2（`XOAUTH2` + `refresh_token` 自动续期 + 无头 `pigeon auth authorize`）+ 原生 `mail-gmail` (REST API) + `mail-jmap` + `deploy/pigeon.service` + Release LTO 优化 | `OAuth2` PKCE 续期、`reqwest` + `ring`、零成本多后端抽象、`systemd` 安全加固 | `mail-oauth/src/client.rs` → `mail-gmail/src/lib.rs` → `mail-jmap/src/lib.rs` → `deploy/pigeon.service` |
 
 ---
 
@@ -140,6 +142,10 @@
 - **Actor-per-Account（`mpsc` + `oneshot` + `watch` 零锁状态快照 + `&mut self` 独占连接）**：[crates/mail-daemon/src/actor.rs](crates/mail-daemon/src/actor.rs)、[crates/mail-core/src/traits.rs](crates/mail-core/src/traits.rs)
 - **跨平台无头 Linux 凭证隔离（`0600` 文件权限校验 + 无 shell 外部命令）**：[crates/mail-daemon/src/secret_store.rs](crates/mail-daemon/src/secret_store.rs)、[crates/mail-daemon/src/accounts_config.rs](crates/mail-daemon/src/accounts_config.rs)
 - **纯 `rustls` 异步 IMAP、RFC 6154 目录发现与标准 MIME 草稿构造**：[crates/mail-imap/src/client.rs](crates/mail-imap/src/client.rs)、[crates/mail-imap/src/special_use.rs](crates/mail-imap/src/special_use.rs)、[crates/mail-imap/src/draft.rs](crates/mail-imap/src/draft.rs)
+- **异步 SMTP（`lettre`）、线程回复与群发幂等展开**：[crates/mail-smtp/src/client.rs](crates/mail-smtp/src/client.rs)、[crates/mail-smtp/src/reply.rs](crates/mail-smtp/src/reply.rs)、[crates/mail-smtp/src/merge.rs](crates/mail-smtp/src/merge.rs)
+- **Outbox 后台 Worker 双阶段幂等防重发与限速**：[crates/mail-daemon/src/outbox_worker.rs](crates/mail-daemon/src/outbox_worker.rs)
+- **`IMAP IDLE`（`Option::take()` 所有权流转）、`NOOP` 心跳与指数退避自愈**：[crates/mail-imap/src/client.rs](crates/mail-imap/src/client.rs)、[crates/mail-daemon/src/backoff.rs](crates/mail-daemon/src/backoff.rs)、[crates/mail-daemon/src/actor.rs](crates/mail-daemon/src/actor.rs)
+- **Google/Microsoft OAuth2 PKCE、`XOAUTH2` 与原生 Gmail REST API / JMAP**：[crates/mail-oauth/src/client.rs](crates/mail-oauth/src/client.rs)、[crates/mail-gmail/src/lib.rs](crates/mail-gmail/src/lib.rs)、[crates/mail-jmap/src/lib.rs](crates/mail-jmap/src/lib.rs)
 
 ---
 
@@ -193,6 +199,25 @@ cargo run --bin pigeon -- --json list --account work --folder INBOX --limit 20
 cargo run --bin pigeon -- --json read --account work --folder INBOX 1
 cargo run --bin pigeon -- --json draft --account work --to bob@example.com --subject "Hello" --body "Draft body"
 cargo run --bin pigeon -- --json move --account work --from INBOX --to Archive 1
+```
+
+### Google Gmail 与 Linux `systemd` 部署模板
+
+- Gmail App Password（1 分钟上手）：[examples/config.gmail-app-password.toml](examples/config.gmail-app-password.toml)
+- Gmail OAuth2（`XOAUTH2` & 原生 Gmail REST API 双模式）：[examples/config.gmail-oauth2.toml](examples/config.gmail-oauth2.toml)
+- JMAP（Fastmail / Stalwart）：[examples/config.jmap.toml](examples/config.jmap.toml)
+- 无头 Linux 用户级服务：[deploy/pigeon.service](deploy/pigeon.service)
+
+```zsh
+# 无头 Linux Google OAuth2 授权引导（支持手动粘贴或加 --listen 127.0.0.1:8765 自动捕获）
+pigeon auth authorize \
+  --provider google \
+  --account gmail \
+  --client-id "YOUR_CLIENT_ID.apps.googleusercontent.com" \
+  --token-file ~/.config/pigeon/gmail-token.json
+
+# 发布构建（开启 thin LTO + strip）
+cargo build --release --bin pigeon
 ```
 
 ---
