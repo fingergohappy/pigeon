@@ -5,11 +5,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use mail_cli::{CliError, ClientCommand};
+use mail_cli::{
+    CliError, ClientCommand, ClientTransportMode, default_client_config_path, load_client_section,
+    resolve_client_target,
+};
 use mail_core::{AccountId, MailError, SecretValue};
 use mail_daemon::{
-    DEFAULT_EVENT_BUS_CAPACITY, DaemonConfig, StoreLocation, default_config_path,
-    load_config_or_default,
+    DEFAULT_EVENT_BUS_CAPACITY, DaemonConfig, ServerTransportMode, StoreLocation,
+    default_config_path, load_config_or_default, resolve_api_token,
 };
 use mail_oauth::{OAuthClient, OAuthClientConfig, OAuthProvider, PkceChallenge};
 use mail_protocol::default_socket_path;
@@ -27,9 +30,29 @@ use tracing_subscriber::EnvFilter;
     about = "Native Rust daemonized mail engine & thin CLI"
 )]
 struct Cli {
+    /// TOML 配置文件路径（也可通过环境变量 `PIGEON_CONFIG` 指定）。
+    #[arg(long, global = true, env = "PIGEON_CONFIG")]
+    config: Option<PathBuf>,
+
     /// Unix Domain Socket 路径（也可通过环境变量 `PIGEON_SOCKET` 指定）。
     #[arg(long, global = true, env = "PIGEON_SOCKET")]
     socket: Option<PathBuf>,
+
+    /// 远程 Daemon `HTTP` 基地址（如 `http://100.64.0.1:7878`，也可通过 `PIGEON_URL` 指定）。
+    #[arg(long, global = true, env = "PIGEON_URL")]
+    url: Option<String>,
+
+    /// 远程 Daemon Bearer API Token（也可通过环境变量 `PIGEON_TOKEN` 指定）。
+    #[arg(long, global = true, env = "PIGEON_TOKEN")]
+    token: Option<String>,
+
+    /// 保存远程 Bearer API Token 的受限文件路径（强制 `0600`）。
+    #[arg(long, global = true, env = "PIGEON_TOKEN_FILE")]
+    token_file: Option<PathBuf>,
+
+    /// 显式指定 CLI 传输模式（`local` 或 `http`，覆盖配置文件中的 `[client].mode`）。
+    #[arg(long, global = true, value_enum, env = "PIGEON_CLIENT_MODE")]
+    client_mode: Option<ClientModeArg>,
 
     /// 以结构化 JSON（`watch` 为 NDJSON）输出到 stdout。
     #[arg(long, global = true)]
@@ -37,6 +60,19 @@ struct Cli {
 
     #[command(subcommand)]
     command: TopCommand,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ClientModeArg {
+    Local,
+    Http,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ServerModeArg {
+    Local,
+    Http,
+    Both,
 }
 
 /// 顶层子命令：单二进制多模式分流入口。
@@ -50,9 +86,18 @@ enum TopCommand {
         /// 本地 SQLite 数据库路径（也可通过环境变量 `PIGEON_DB` 指定）。
         #[arg(long, env = "PIGEON_DB")]
         db: Option<PathBuf>,
-        /// TOML 账号配置文件路径（也可通过环境变量 `PIGEON_CONFIG` 指定）。
-        #[arg(long, env = "PIGEON_CONFIG")]
-        config: Option<PathBuf>,
+        /// 服务端监听模式（`local` / `http` / `both`，覆盖配置文件中的 `[server].mode`）。
+        #[arg(long, value_enum, env = "PIGEON_SERVER_MODE")]
+        mode: Option<ServerModeArg>,
+        /// `HTTP` 监听地址（如 `127.0.0.1:7878` 或 Tailscale IP）。
+        #[arg(long, env = "PIGEON_LISTEN")]
+        listen: Option<String>,
+        /// `HTTP` Bearer API Token（非回环地址强制要求）。
+        #[arg(long, env = "PIGEON_API_TOKEN")]
+        api_token: Option<String>,
+        /// 保存 `HTTP` Bearer API Token 的受限文件路径（强制 `0600`）。
+        #[arg(long, env = "PIGEON_API_TOKEN_FILE")]
+        api_token_file: Option<PathBuf>,
     },
     /// 无头 Linux / 桌面端 `OAuth2` 授权引导工具（Google Gmail / Microsoft 365）。
     Auth {
@@ -119,22 +164,49 @@ fn install_tls_provider() {
 
 /// 程序入口。
 #[tokio::main]
+#[allow(clippy::too_many_lines)]
 async fn main() -> ExitCode {
     install_tls_provider();
     let cli = Cli::parse();
-    let socket_path = cli.socket.unwrap_or_else(default_socket_path);
     let json = cli.json;
 
     match cli.command {
         TopCommand::Daemon {
             event_bus_capacity,
             db,
-            config,
+            mode,
+            listen,
+            api_token,
+            api_token_file,
         } => {
             init_tracing();
-            let config_path = config.unwrap_or_else(default_config_path);
+            let config_path = cli.config.unwrap_or_else(default_config_path);
             let parsed = match load_config_or_default(&config_path) {
                 Ok(cfg) => cfg,
+                Err(err) => {
+                    emit_daemon_error(&err, json);
+                    return ExitCode::from(err.exit_code());
+                }
+            };
+            let socket_path = cli
+                .socket
+                .or(parsed.server.socket)
+                .unwrap_or_else(default_socket_path);
+            let transport_mode = match mode {
+                Some(ServerModeArg::Local) => ServerTransportMode::Local,
+                Some(ServerModeArg::Http) => ServerTransportMode::Http,
+                Some(ServerModeArg::Both) => ServerTransportMode::Both,
+                None => parsed.server.mode,
+            };
+            let http_listen = listen.or(parsed.server.listen);
+            let http_token = match resolve_api_token(
+                api_token.map(SecretValue::new),
+                api_token_file
+                    .as_deref()
+                    .or(parsed.server.api_token_file.as_deref()),
+                parsed.server.api_token_env.as_deref(),
+            ) {
+                Ok(tok) => tok,
                 Err(err) => {
                     emit_daemon_error(&err, json);
                     return ExitCode::from(err.exit_code());
@@ -145,6 +217,9 @@ async fn main() -> ExitCode {
                 event_bus_capacity,
                 store: StoreLocation::File(db.unwrap_or_else(default_db_path)),
                 accounts: parsed.accounts,
+                transport_mode,
+                http_listen,
+                http_token,
             };
             match mail_daemon::run(daemon_config).await {
                 Ok(()) => ExitCode::SUCCESS,
@@ -161,13 +236,41 @@ async fn main() -> ExitCode {
                 ExitCode::from(err.exit_code())
             }
         },
-        TopCommand::Client(cmd) => match mail_cli::execute(socket_path, json, cmd).await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                emit_cli_error(&err, json);
-                ExitCode::from(err.exit_code())
+        TopCommand::Client(cmd) => {
+            let config_path = cli.config.unwrap_or_else(default_client_config_path);
+            let section = match load_client_section(&config_path) {
+                Ok(s) => s,
+                Err(err) => {
+                    emit_cli_error(&err, json);
+                    return ExitCode::from(err.exit_code());
+                }
+            };
+            let explicit_mode = cli.client_mode.map(|m| match m {
+                ClientModeArg::Local => ClientTransportMode::Local,
+                ClientModeArg::Http => ClientTransportMode::Http,
+            });
+            let target = match resolve_client_target(
+                &section,
+                explicit_mode,
+                cli.socket,
+                cli.url,
+                cli.token,
+                cli.token_file.as_deref(),
+            ) {
+                Ok(t) => t,
+                Err(err) => {
+                    emit_cli_error(&err, json);
+                    return ExitCode::from(err.exit_code());
+                }
+            };
+            match mail_cli::execute(target, json, cmd).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    emit_cli_error(&err, json);
+                    ExitCode::from(err.exit_code())
+                }
             }
-        },
+        }
     }
 }
 

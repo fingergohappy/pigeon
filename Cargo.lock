@@ -1039,10 +1039,14 @@ dependencies = [
  "mail-core",
  "mail-protocol",
  "mail-smtp",
+ "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "time",
  "tokio",
+ "toml",
 ]
 
 [[package]]
@@ -1068,6 +1072,7 @@ dependencies = [
  "mail-smtp",
  "mail-store",
  "serde",
+ "serde_json",
  "time",
  "tokio",
  "tokio-util",

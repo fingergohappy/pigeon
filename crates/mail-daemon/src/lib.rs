@@ -5,20 +5,22 @@ pub mod actor;
 pub mod backoff;
 pub mod config;
 pub mod event_bus;
+mod http_server;
 pub mod outbox_worker;
 pub mod secret_store;
 pub mod server;
 
 pub use accounts_config::{
     AccountConfig, ImapAccountConfig, JmapAccountConfig, PigeonConfig, SecretSourceConfig,
-    SmtpAccountConfig, default_config_path, load_config_or_default, parse_config_toml,
+    ServerConfig, ServerTransportMode, SmtpAccountConfig, default_config_path,
+    load_config_or_default, parse_config_toml, resolve_api_token,
 };
 pub use actor::{
     AccountHandle, ActorOptions, ActorRegistry, spawn_account_actor,
     spawn_account_actor_with_options,
 };
 pub use backoff::ExponentialBackoff;
-pub use config::{DEFAULT_EVENT_BUS_CAPACITY, DaemonConfig, StoreLocation};
+pub use config::{DEFAULT_EVENT_BUS_CAPACITY, DEFAULT_HTTP_LISTEN, DaemonConfig, StoreLocation};
 pub use event_bus::EventBus;
 pub use outbox_worker::{AccountSenderEntry, DynSender, SenderRegistry, spawn_outbox_worker};
 pub use secret_store::MultiBackendSecretStore;
@@ -1335,5 +1337,162 @@ var = "PIGEON_TEST_UNUSED_VAR"
 
         handle.shutdown();
         handle.wait().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn server_config_parses_modes_and_rejects_unauthenticated_non_loopback_http() {
+        let raw = r#"
+[server]
+mode = "both"
+listen = "127.0.0.1:7878"
+api_token_env = "PIGEON_API_TOKEN"
+
+[client]
+mode = "http"
+url = "http://127.0.0.1:7878"
+
+[[accounts]]
+id = "work"
+display_name = "Work"
+email = { address = "alice@example.com" }
+
+[accounts.imap]
+host = "imap.example.com"
+
+[accounts.secret]
+kind = "env"
+var = "PW"
+"#;
+        let parsed = parse_config_toml(raw).unwrap();
+        assert_eq!(parsed.server.mode, ServerTransportMode::Both);
+        assert_eq!(parsed.server.listen.as_deref(), Some("127.0.0.1:7878"));
+
+        // 非回环地址未配置 API Token 必须被安全护栏拒绝。
+        let res = start(DaemonConfig::in_memory_http("0.0.0.0:0".to_owned(), None)).await;
+        assert!(matches!(res, Err(MailError::InvalidInput { .. })));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn dual_transport_both_and_http_only_modes_work_with_auth_and_sse() {
+        use tokio::io::AsyncReadExt;
+
+        let sock = temp_socket_path("dual-both");
+        let token = mail_core::SecretValue::new("top-secret-api-tok");
+        let handle = start(DaemonConfig::in_memory_both(
+            sock.clone(),
+            "127.0.0.1:0".to_owned(),
+            Some(token.clone()),
+        ))
+        .await
+        .unwrap();
+        let addr = handle.http_addr().unwrap();
+
+        // 1. 本机 Unix Socket 照常工作。
+        let unix_pong = send_request(&sock, 1, Request::Ping).await;
+        assert!(matches!(
+            unix_pong.result,
+            ResponseResult::Ok {
+                data: Response::Pong { .. }
+            }
+        ));
+
+        // 辅助函数：发送最小 HTTP 请求并返回原始响应文本。
+        let send_http = |req_bytes: String| async move {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream.write_all(req_bytes.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            let mut out = String::new();
+            let _ = stream.read_to_string(&mut out).await.unwrap();
+            out
+        };
+
+        // 2. GET /healthz 免鉴权返回 200。
+        let health = send_http(format!(
+            "GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        ))
+        .await;
+        assert!(health.starts_with("HTTP/1.1 200 OK"));
+        assert!(health.contains("\"status\":\"ok\""));
+
+        // 3. POST /rpc 缺少/错误 Token 返回 401。
+        let bare_ping = r#"{"method":"ping"}"#;
+        let unauth = send_http(format!(
+            "POST /rpc HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bare_ping}",
+            bare_ping.len()
+        ))
+        .await;
+        assert!(unauth.starts_with("HTTP/1.1 401 Unauthorized"));
+
+        // 4. POST /rpc 携带正确 Bearer Token（支持裸 Request JSON）返回 200 Pong。
+        let ok_rpc = send_http(format!(
+            "POST /rpc HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bare_ping}",
+            token.expose(),
+            bare_ping.len()
+        ))
+        .await;
+        assert!(ok_rpc.starts_with("HTTP/1.1 200 OK"));
+        assert!(ok_rpc.contains("\"type\":\"pong\""));
+
+        // 5. GET /events SSE 接收事件并在 DaemonShuttingDown 时优雅结束。
+        let mut sse_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let sse_req = format!(
+            "GET /events HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\n\r\n",
+            token.expose()
+        );
+        sse_stream.write_all(sse_req.as_bytes()).await.unwrap();
+        sse_stream.flush().await.unwrap();
+
+        let mut sse_buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        let n = sse_stream.read(&mut tmp).await.unwrap();
+        sse_buf.extend_from_slice(&tmp[..n]);
+        assert!(String::from_utf8_lossy(&sse_buf).starts_with("HTTP/1.1 200 OK"));
+
+        handle.shutdown();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if let Ok(Ok(m)) = tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                sse_stream.read(&mut tmp),
+            )
+            .await
+            {
+                if m == 0 {
+                    break;
+                }
+                sse_buf.extend_from_slice(&tmp[..m]);
+                if String::from_utf8_lossy(&sse_buf).contains("daemon_shutting_down") {
+                    break;
+                }
+            }
+        }
+        assert!(String::from_utf8_lossy(&sse_buf).contains("daemon_shutting_down"));
+        handle.wait().await.unwrap();
+        assert!(!sock.exists());
+
+        // 6. HTTP-only 模式不应创建任何 Unix Socket 文件。
+        let never_sock = temp_socket_path("should-not-exist");
+        let _ = fs::remove_file(&never_sock);
+        let http_cfg = DaemonConfig {
+            socket_path: never_sock.clone(),
+            ..DaemonConfig::in_memory_http("127.0.0.1:0".to_owned(), Some(token.clone()))
+        };
+        let http_handle = start(http_cfg).await.unwrap();
+        assert!(!never_sock.exists());
+        let http_addr = http_handle.http_addr().unwrap();
+        let shut_body = r#"{"method":"shutdown"}"#;
+        let mut st = tokio::net::TcpStream::connect(http_addr).await.unwrap();
+        let req = format!(
+            "POST /rpc HTTP/1.1\r\nHost: {http_addr}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{shut_body}",
+            token.expose(),
+            shut_body.len()
+        );
+        st.write_all(req.as_bytes()).await.unwrap();
+        st.flush().await.unwrap();
+        let mut resp = String::new();
+        let _ = st.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.contains("shutdown_ack"));
+        http_handle.wait().await.unwrap();
     }
 }

@@ -1,8 +1,8 @@
-//! 通过 Unix Domain Socket 连接 Daemon 的极薄异步客户端。
+//! 通过本机 Unix Domain Socket 或远程 `HTTP` `JSON` + `SSE` 连接 Daemon 的极薄异步客户端。
 
 use std::path::PathBuf;
 
-use mail_core::{AccountId, MailError};
+use mail_core::{AccountId, MailError, SecretValue};
 use mail_protocol::{
     Event, EventEnvelope, MAX_FRAME_BYTES, Request, RequestEnvelope, Response, ResponseEnvelope,
     ResponseResult, decode_line, encode_line,
@@ -10,128 +10,287 @@ use mail_protocol::{
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
+use crate::config::ClientTarget;
 use crate::error::CliError;
 
-/// `mail-daemon` Unix Domain Socket 客户端。
+/// 内部传输层枚举：本机 Unix Socket 或远程 `HTTP` + `SSE`。
+#[derive(Debug, Clone)]
+enum ClientTransport {
+    Unix(PathBuf),
+    Http {
+        base_url: String,
+        token: Option<SecretValue>,
+        http: reqwest::Client,
+    },
+}
+
+/// `mail-daemon` 统一客户端（透明支持本机 Socket 与远程 `HTTP`）。
 #[derive(Debug, Clone)]
 pub struct DaemonClient {
-    socket_path: PathBuf,
+    transport: ClientTransport,
 }
 
 impl DaemonClient {
-    /// 构造指向指定 Socket 路径的客户端。
+    /// 构造指向本机 Unix Domain Socket 的客户端。
     #[must_use]
     pub fn new(socket_path: PathBuf) -> Self {
-        Self { socket_path }
+        Self {
+            transport: ClientTransport::Unix(socket_path),
+        }
+    }
+
+    /// 构造指向远程 `HTTP` Daemon 的客户端。
+    pub fn new_http(base_url: &str, token: Option<SecretValue>) -> Result<Self, CliError> {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let http = reqwest::Client::builder().build().map_err(|err| {
+            CliError::Local(MailError::Internal(format!(
+                "failed to build CLI HTTP client: {err}"
+            )))
+        })?;
+        Ok(Self {
+            transport: ClientTransport::Http {
+                base_url: base_url.trim_end_matches('/').to_owned(),
+                token,
+                http,
+            },
+        })
+    }
+
+    /// 根据解析后的 [`ClientTarget`] 构造客户端。
+    pub fn from_target(target: ClientTarget) -> Result<Self, CliError> {
+        match target {
+            ClientTarget::Unix(socket_path) => Ok(Self::new(socket_path)),
+            ClientTarget::Http { base_url, token } => Self::new_http(&base_url, token),
+        }
     }
 
     /// 发送单次请求并等待对应响应。
-    ///
-    /// 流程：连接 Daemon → 编码并发送一行 NDJSON → 有界读取一行响应 → 解包结果或错误。
     pub async fn request(&self, req: Request) -> Result<Response, CliError> {
-        let mut stream = self.connect().await?;
-        let payload = encode_line(&RequestEnvelope::new(1, req))?;
-        stream.write_all(&payload).await?;
-        stream.flush().await?;
-
-        let mut reader = BufReader::new(stream);
-        // 如果服务端什么都没回就直接断开（None），按 Daemon 不可用（退出码 6）处理。
-        let line = read_bounded_line(&mut reader).await?.ok_or_else(|| {
-            CliError::Local(MailError::DaemonUnavailable {
-                socket_path: self.socket_path.display().to_string(),
-                reason: "connection closed before response".to_owned(),
-            })
-        })?;
-
-        let envelope: ResponseEnvelope = decode_line(&line)?;
-        match envelope.result {
-            ResponseResult::Ok { data } => Ok(data),
-            // 把远端结构化错误原样包装为 `CliError::Rpc`，保留错误码与退出码。
-            ResponseResult::Err { error } => Err(CliError::Rpc(error)),
+        match &self.transport {
+            ClientTransport::Unix(socket_path) => unix_request(socket_path, req).await,
+            ClientTransport::Http {
+                base_url,
+                token,
+                http,
+            } => http_request(http, base_url, token.as_ref(), req).await,
         }
     }
 
     /// 订阅实时事件流，逐条交给 `on_event` 回调处理。
     ///
     /// 收到 `Ctrl+C`、`Event::DaemonShuttingDown` 或服务端 EOF 时优雅返回 `Ok(())`。
-    pub async fn watch<F>(
-        &self,
-        account: Option<AccountId>,
-        mut on_event: F,
-    ) -> Result<(), CliError>
+    pub async fn watch<F>(&self, account: Option<AccountId>, on_event: F) -> Result<(), CliError>
     where
         F: FnMut(&EventEnvelope) -> Result<(), CliError>,
     {
-        // 第 1 步：建立连接并发送 `Request::Watch` 订阅请求。
-        let mut stream = self.connect().await?;
-        let payload = encode_line(&RequestEnvelope::new(1, Request::Watch { account }))?;
-        stream.write_all(&payload).await?;
-        stream.flush().await?;
+        match &self.transport {
+            ClientTransport::Unix(socket_path) => unix_watch(socket_path, account, on_event).await,
+            ClientTransport::Http {
+                base_url,
+                token,
+                http,
+            } => http_watch(http, base_url, token.as_ref(), account, on_event).await,
+        }
+    }
+}
 
-        // 第 2 步：等待服务端回复握手确认 `Response::WatchStarted`。
-        let mut reader = BufReader::new(stream);
-        let ack_line = read_bounded_line(&mut reader).await?.ok_or_else(|| {
-            CliError::Local(MailError::DaemonUnavailable {
-                socket_path: self.socket_path.display().to_string(),
-                reason: "connection closed before watch acknowledgement".to_owned(),
-            })
-        })?;
+async fn unix_request(socket_path: &PathBuf, req: Request) -> Result<Response, CliError> {
+    let mut stream = unix_connect(socket_path).await?;
+    let payload = encode_line(&RequestEnvelope::new(1, req))?;
+    stream.write_all(&payload).await?;
+    stream.flush().await?;
 
-        let ack: ResponseEnvelope = decode_line(&ack_line)?;
-        match ack.result {
-            ResponseResult::Ok {
-                data: Response::WatchStarted { .. },
-            } => {}
-            ResponseResult::Err { error } => return Err(CliError::Rpc(error)),
-            ResponseResult::Ok { data } => {
-                return Err(CliError::Local(MailError::ProtocolError {
-                    protocol: "pigeon-ipc",
-                    reason: format!("expected watch_started response, got {data:?}"),
-                }));
+    let mut reader = BufReader::new(stream);
+    let line = read_bounded_line(&mut reader).await?.ok_or_else(|| {
+        CliError::Local(MailError::DaemonUnavailable {
+            socket_path: socket_path.display().to_string(),
+            reason: "connection closed before response".to_owned(),
+        })
+    })?;
+
+    let envelope: ResponseEnvelope = decode_line(&line)?;
+    match envelope.result {
+        ResponseResult::Ok { data } => Ok(data),
+        ResponseResult::Err { error } => Err(CliError::Rpc(error)),
+    }
+}
+
+async fn http_request(
+    http: &reqwest::Client,
+    base_url: &str,
+    token: Option<&SecretValue>,
+    req: Request,
+) -> Result<Response, CliError> {
+    let url = format!("{base_url}/rpc");
+    let mut builder = http.post(&url).json(&RequestEnvelope::new(1, req));
+    if let Some(tok) = token {
+        builder = builder.bearer_auth(tok.expose());
+    }
+    let resp = builder.send().await.map_err(|err| {
+        CliError::Local(MailError::DaemonUnavailable {
+            socket_path: url.clone(),
+            reason: err.to_string(),
+        })
+    })?;
+    let status = resp.status();
+    let bytes = resp.bytes().await.map_err(|err| {
+        CliError::Local(MailError::ConnectionFailed {
+            reason: format!("failed to read HTTP response: {err}"),
+        })
+    })?;
+    let envelope: ResponseEnvelope = serde_json::from_slice(&bytes).map_err(|err| {
+        CliError::Local(MailError::ProtocolError {
+            protocol: "pigeon-http",
+            reason: format!("HTTP {status} invalid JSON response: {err}"),
+        })
+    })?;
+    match envelope.result {
+        ResponseResult::Ok { data } => Ok(data),
+        ResponseResult::Err { error } => Err(CliError::Rpc(error)),
+    }
+}
+
+async fn unix_watch<F>(
+    socket_path: &PathBuf,
+    account: Option<AccountId>,
+    mut on_event: F,
+) -> Result<(), CliError>
+where
+    F: FnMut(&EventEnvelope) -> Result<(), CliError>,
+{
+    let mut stream = unix_connect(socket_path).await?;
+    let payload = encode_line(&RequestEnvelope::new(1, Request::Watch { account }))?;
+    stream.write_all(&payload).await?;
+    stream.flush().await?;
+
+    let mut reader = BufReader::new(stream);
+    let ack_line = read_bounded_line(&mut reader).await?.ok_or_else(|| {
+        CliError::Local(MailError::DaemonUnavailable {
+            socket_path: socket_path.display().to_string(),
+            reason: "connection closed before watch acknowledgement".to_owned(),
+        })
+    })?;
+
+    let ack: ResponseEnvelope = decode_line(&ack_line)?;
+    match ack.result {
+        ResponseResult::Ok {
+            data: Response::WatchStarted { .. },
+        } => {}
+        ResponseResult::Err { error } => return Err(CliError::Rpc(error)),
+        ResponseResult::Ok { data } => {
+            return Err(CliError::Local(MailError::ProtocolError {
+                protocol: "pigeon-ipc",
+                reason: format!("expected watch_started response, got {data:?}"),
+            }));
+        }
+    }
+
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            line_res = read_bounded_line(&mut reader) => {
+                let Some(line) = line_res? else {
+                    break;
+                };
+                let event_env: EventEnvelope = decode_line(&line)?;
+                let shutting_down = matches!(event_env.event, Event::DaemonShuttingDown);
+                on_event(&event_env)?;
+                if shutting_down {
+                    break;
+                }
             }
         }
+    }
 
-        // 第 3 步：进入长连接事件循环，同时监听终端 Ctrl+C 与服务端推送的下一行事件。
-        loop {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => break,
-                line_res = read_bounded_line(&mut reader) => {
-                    let Some(line) = line_res? else {
-                        // 服务端已关闭连接（EOF），正常结束监听。
-                        break;
-                    };
-                    let event_env: EventEnvelope = decode_line(&line)?;
-                    let shutting_down = matches!(event_env.event, Event::DaemonShuttingDown);
-                    // 先把退出事件交给回调打印出去，再跳出循环。
-                    on_event(&event_env)?;
-                    if shutting_down {
-                        break;
+    Ok(())
+}
+
+async fn http_watch<F>(
+    http: &reqwest::Client,
+    base_url: &str,
+    token: Option<&SecretValue>,
+    account: Option<AccountId>,
+    mut on_event: F,
+) -> Result<(), CliError>
+where
+    F: FnMut(&EventEnvelope) -> Result<(), CliError>,
+{
+    let url = format!("{base_url}/events");
+    let mut builder = http.get(&url);
+    if let Some(tok) = token {
+        builder = builder.bearer_auth(tok.expose());
+    }
+    if let Some(acc) = &account {
+        builder = builder.query(&[("account", acc.as_str())]);
+    }
+    let mut resp = builder.send().await.map_err(|err| {
+        CliError::Local(MailError::DaemonUnavailable {
+            socket_path: url.clone(),
+            reason: err.to_string(),
+        })
+    })?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let bytes = resp.bytes().await.unwrap_or_default();
+        if let Ok(env) = serde_json::from_slice::<ResponseEnvelope>(&bytes)
+            && let ResponseResult::Err { error } = env.result
+        {
+            return Err(CliError::Rpc(error));
+        }
+        return Err(CliError::Local(MailError::ProtocolError {
+            protocol: "pigeon-http",
+            reason: format!("SSE /events returned HTTP {status}"),
+        }));
+    }
+
+    let mut pending = String::new();
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            chunk_res = resp.chunk() => {
+                let Some(chunk) = chunk_res.map_err(|err| {
+                    CliError::Local(MailError::ConnectionFailed {
+                        reason: format!("SSE stream failed: {err}"),
+                    })
+                })? else {
+                    break;
+                };
+                pending.push_str(&String::from_utf8_lossy(&chunk));
+                while let Some(pos) = pending.find('\n') {
+                    let line = pending[..pos].trim_end_matches('\r').to_owned();
+                    pending.drain(..=pos);
+                    if let Some(json_str) = line.strip_prefix("data:").map(str::trim)
+                        && !json_str.is_empty()
+                    {
+                        let event_env: EventEnvelope = decode_line(json_str.as_bytes())?;
+                        let shutting_down = matches!(event_env.event, Event::DaemonShuttingDown);
+                        on_event(&event_env)?;
+                        if shutting_down {
+                            return Ok(());
+                        }
                     }
                 }
             }
         }
-
-        Ok(())
     }
 
-    /// 连接本地 Unix Domain Socket。
-    ///
-    /// 若 Daemon 尚未启动或 Socket 文件不存在，统一映射为 `MailError::DaemonUnavailable`（退出码 `6`）。
-    async fn connect(&self) -> Result<UnixStream, CliError> {
-        UnixStream::connect(&self.socket_path).await.map_err(|err| {
-            CliError::Local(MailError::DaemonUnavailable {
-                socket_path: self.socket_path.display().to_string(),
-                reason: err.to_string(),
-            })
+    Ok(())
+}
+
+async fn unix_connect(socket_path: &PathBuf) -> Result<UnixStream, CliError> {
+    UnixStream::connect(socket_path).await.map_err(|err| {
+        CliError::Local(MailError::DaemonUnavailable {
+            socket_path: socket_path.display().to_string(),
+            reason: err.to_string(),
         })
-    }
+    })
 }
 
 /// 带字节上限地读取一行服务端响应/事件；返回 `Ok(None)` 表示服务端正常断开（EOF）。
 async fn read_bounded_line(
     reader: &mut BufReader<UnixStream>,
 ) -> Result<Option<Vec<u8>>, CliError> {
-    // 最多多读 1 字节，用于快速发现超长帧而不消耗多余内存。
     let limit = MAX_FRAME_BYTES + 1;
     let mut buf = Vec::new();
     let n = reader

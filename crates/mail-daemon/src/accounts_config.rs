@@ -7,7 +7,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use mail_core::{AccountId, AccountSummary, EmailAddress, MailError, ProtocolKind};
+use mail_core::{AccountId, AccountSummary, EmailAddress, MailError, ProtocolKind, SecretValue};
 use mail_imap::{ImapConfig, ImapSecurity};
 use mail_oauth::OAuthProvider;
 use mail_smtp::{SmtpAuthMethod, SmtpConfig, SmtpSecurity};
@@ -30,9 +30,41 @@ pub fn default_config_path() -> PathBuf {
     PathBuf::from("/etc/pigeon/config.toml")
 }
 
+/// Daemon 监听传输模式（本机 Unix Socket、远程 `HTTP` 或两者同时开启）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerTransportMode {
+    /// 仅监听本机 `0600` Unix Domain Socket（默认最安全）。
+    #[default]
+    Local,
+    /// 仅监听 `HTTP` JSON `/rpc` + `SSE` `/events`。
+    Http,
+    /// 同时监听本机 Unix Domain Socket 与远程 `HTTP` 端口。
+    Both,
+}
+
+/// TOML 中的 `[server]` 监听配置。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ServerConfig {
+    /// 监听传输模式（`local` / `http` / `both`）。
+    #[serde(default)]
+    pub mode: ServerTransportMode,
+    /// 可选覆盖本机 Unix Domain Socket 路径。
+    pub socket: Option<PathBuf>,
+    /// `HTTP` 监听地址（默认 `127.0.0.1:7878`；非回环地址强制要求配置 API Token）。
+    pub listen: Option<String>,
+    /// 保存 API Bearer Token 的受限文件路径（Unix 下强制校验 `0600` 权限）。
+    pub api_token_file: Option<PathBuf>,
+    /// 保存 API Bearer Token 的环境变量名。
+    pub api_token_env: Option<String>,
+}
+
 /// 顶层 TOML 配置。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PigeonConfig {
+    /// Daemon 服务端监听配置。
+    #[serde(default)]
+    pub server: ServerConfig,
     /// 已配置的邮箱账号列表。
     #[serde(default)]
     pub accounts: Vec<AccountConfig>,
@@ -218,6 +250,62 @@ pub fn parse_config_toml(raw: &str) -> Result<PigeonConfig, MailError> {
         field: "config",
         reason: format!("invalid TOML config: {err}"),
     })
+}
+
+/// 按优先级解析 `HTTP` API Bearer Token：显式参数 → 受限文件（`0600`）→ 环境变量。
+pub fn resolve_api_token(
+    explicit: Option<SecretValue>,
+    token_file: Option<&Path>,
+    token_env: Option<&str>,
+) -> Result<Option<SecretValue>, MailError> {
+    if let Some(tok) = explicit.filter(|s| !s.expose().trim().is_empty()) {
+        return Ok(Some(SecretValue::new(tok.expose().trim())));
+    }
+    if let Some(path) = token_file {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mode = fs::metadata(path)
+                .map_err(|err| MailError::InvalidInput {
+                    field: "server.api_token_file",
+                    reason: format!("failed to stat token file `{}`: {err}", path.display()),
+                })?
+                .permissions()
+                .mode()
+                & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(MailError::InvalidInput {
+                    field: "server.api_token_file",
+                    reason: format!(
+                        "token file `{}` has insecure permissions {mode:04o}; expected 0600",
+                        path.display()
+                    ),
+                });
+            }
+        }
+        let raw = fs::read_to_string(path).map_err(|err| MailError::InvalidInput {
+            field: "server.api_token_file",
+            reason: format!("failed to read token file `{}`: {err}", path.display()),
+        })?;
+        let trimmed = raw.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            return Err(MailError::InvalidInput {
+                field: "server.api_token_file",
+                reason: format!("token file `{}` is empty", path.display()),
+            });
+        }
+        return Ok(Some(SecretValue::new(trimmed)));
+    }
+    if let Some(var) = token_env
+        && let Ok(val) = env::var(var)
+    {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(SecretValue::new(trimmed)));
+        }
+    }
+    Ok(None)
 }
 
 const fn default_protocol() -> ProtocolKind {

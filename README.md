@@ -120,6 +120,7 @@
 | **M6 OAuth2 / 多协议与 Linux 发布** | ✅ `m6` | Google / Microsoft OAuth2（`XOAUTH2` + `refresh_token` 自动续期 + 无头 `pigeon auth authorize`）+ 原生 `mail-gmail` (REST API) + `mail-jmap` + `deploy/pigeon.service` + Release LTO 优化 | `OAuth2` PKCE 续期、`reqwest` + `ring`、零成本多后端抽象、`systemd` 安全加固 | `mail-oauth/src/client.rs` → `mail-gmail/src/lib.rs` → `mail-jmap/src/lib.rs` → `deploy/pigeon.service` |
 | **M7 全能力补齐与生产加固** | ✅ `m7` | 动态 `AccessTokenProvider`（IMAP/SMTP `XOAUTH2` 自动续期）、IMAP Modified `UTF-7` 中文目录解码、`mail-gmail` 确定性 ID 映射与增量同步、完整 `mail-jmap` 收发、原生 `mail-graph`（Microsoft Graph API）、CLI `search` / `outbox` | 对象安全异步 Trait、RFC 3501 `UTF-7`、SHA-256 确定性映射、Mock HTTP 集成测试 | `mail-core/src/traits.rs` → `mail-imap/src/utf7.rs` → `mail-jmap/src/lib.rs` → `mail-graph/src/lib.rs` |
 | **M8 全邮箱远程搜索与中文分词** | ✅ `m8` | 全协议远程搜索（IMAP `UID SEARCH` / Gmail `X-GM-RAW` / Gmail API / `JMAP` / `Graph`）、SQLite `FTS5` 升级 `trigram` + 1–2 字 `LIKE` 兜底、可选 `sync_on_start = false` 零启动缓存开关 | SQLite v2 迁移重建索引、IMAP `X-GM-RAW` / `LITERAL+`、`All Mail` 自动发现 | `mail-store/src/migrations.rs` → `mail-imap/src/client.rs` → `mail-daemon/src/actor.rs` |
+| **M9 本机 / 远程 HTTP 双栈传输** | ✅ `m9` | `[server]` 支持 `mode = "local" | "http" | "both"`（`POST /rpc` + `SSE /events` + `GET /healthz` + 常量时间 Bearer Token 鉴权），`[client]` 支持 `mode = "local" | "http"` 全 CLI 命令透明切换 | 纯 Tokio `HTTP/1.1` + `SSE`、非回环强鉴权护栏、CLI 传输抽象 | `mail-daemon/src/http_server.rs` → `mail-cli/src/config.rs` → `mail-cli/src/client.rs` |
 
 ---
 
@@ -216,7 +217,24 @@ cargo run --bin pigeon -- --json outbox --pending-only
 - Gmail OAuth2（`XOAUTH2` & 原生 Gmail REST API 双模式）：[examples/config.gmail-oauth2.toml](examples/config.gmail-oauth2.toml)
 - Microsoft Graph REST API（Outlook / Microsoft 365）：[examples/config.microsoft-graph.toml](examples/config.microsoft-graph.toml)
 - JMAP（Fastmail / Stalwart）：[examples/config.jmap.toml](examples/config.jmap.toml)
+- 本机 Socket / 远程 `HTTP` 双栈配置：[examples/config.remote-http.toml](examples/config.remote-http.toml)
 - 无头 Linux 用户级服务：[deploy/pigeon.service](deploy/pigeon.service)
+
+```zsh
+# 双栈模式启动（同时监听本机 Socket 与 127.0.0.1:7878）
+pigeon daemon --mode both --listen 127.0.0.1:7878 --api-token-file ~/.pigeon/api.token
+
+# 任意 CLI 命令远程调用（或在 config.toml 里配 [client] mode = "http" 后省略参数）
+pigeon --url http://127.0.0.1:7878 --token-file ~/.pigeon/api.token --json status
+pigeon --url http://127.0.0.1:7878 --token-file ~/.pigeon/api.token --json watch
+
+# 直接 curl 调用（支持裸 Request JSON）
+curl -s http://127.0.0.1:7878/healthz
+curl -s -X POST http://127.0.0.1:7878/rpc \
+  -H "Authorization: Bearer $(cat ~/.pigeon/api.token)" \
+  -H "Content-Type: application/json" \
+  -d '{"method":"ping"}'
+```
 
 ```zsh
 # 无头 Linux Google OAuth2 授权引导（支持手动粘贴或加 --listen 127.0.0.1:8765 自动捕获）

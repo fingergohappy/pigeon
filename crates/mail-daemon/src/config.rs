@@ -2,13 +2,17 @@
 
 use std::path::PathBuf;
 
+use mail_core::SecretValue;
 use mail_protocol::default_socket_path;
 use mail_store::default_db_path;
 
-use crate::accounts_config::AccountConfig;
+use crate::accounts_config::{AccountConfig, ServerTransportMode};
 
 /// 默认事件总线缓冲容量。
 pub const DEFAULT_EVENT_BUS_CAPACITY: usize = 256;
+
+/// 默认 `HTTP` 监听地址（仅回环）。
+pub const DEFAULT_HTTP_LISTEN: &str = "127.0.0.1:7878";
 
 /// 本地 SQLite 存储位置。
 #[derive(Debug, Clone)]
@@ -30,6 +34,12 @@ pub struct DaemonConfig {
     pub store: StoreLocation,
     /// 已加载的邮箱账号配置（不含明文密码）。
     pub accounts: Vec<AccountConfig>,
+    /// 传输监听模式（`local` / `http` / `both`）。
+    pub transport_mode: ServerTransportMode,
+    /// `HTTP` 监听地址（`http` / `both` 模式生效）。
+    pub http_listen: Option<String>,
+    /// `HTTP` Bearer API Token（非回环地址强制要求）。
+    pub http_token: Option<SecretValue>,
 }
 
 impl DaemonConfig {
@@ -41,10 +51,13 @@ impl DaemonConfig {
             event_bus_capacity: DEFAULT_EVENT_BUS_CAPACITY,
             store: StoreLocation::File(default_db_path()),
             accounts: Vec::new(),
+            transport_mode: ServerTransportMode::Local,
+            http_listen: None,
+            http_token: None,
         }
     }
 
-    /// 构造使用内存 SQLite 的测试配置（零磁盘残留）。
+    /// 构造使用内存 SQLite 的本地 Socket 测试配置（零磁盘残留）。
     #[must_use]
     pub fn in_memory(socket_path: PathBuf) -> Self {
         Self {
@@ -52,6 +65,41 @@ impl DaemonConfig {
             event_bus_capacity: DEFAULT_EVENT_BUS_CAPACITY,
             store: StoreLocation::Memory,
             accounts: Vec::new(),
+            transport_mode: ServerTransportMode::Local,
+            http_listen: None,
+            http_token: None,
+        }
+    }
+
+    /// 构造仅开启 `HTTP` 端口的内存测试配置。
+    #[must_use]
+    pub fn in_memory_http(listen: String, token: Option<SecretValue>) -> Self {
+        Self {
+            socket_path: default_socket_path(),
+            event_bus_capacity: DEFAULT_EVENT_BUS_CAPACITY,
+            store: StoreLocation::Memory,
+            accounts: Vec::new(),
+            transport_mode: ServerTransportMode::Http,
+            http_listen: Some(listen),
+            http_token: token,
+        }
+    }
+
+    /// 构造同时开启本机 Socket 与 `HTTP` 端口的内存测试配置。
+    #[must_use]
+    pub fn in_memory_both(
+        socket_path: PathBuf,
+        listen: String,
+        token: Option<SecretValue>,
+    ) -> Self {
+        Self {
+            socket_path,
+            event_bus_capacity: DEFAULT_EVENT_BUS_CAPACITY,
+            store: StoreLocation::Memory,
+            accounts: Vec::new(),
+            transport_mode: ServerTransportMode::Both,
+            http_listen: Some(listen),
+            http_token: token,
         }
     }
 }

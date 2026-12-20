@@ -12,6 +12,7 @@ use mail_protocol::{EventEnvelope, Request, Response};
 use mail_smtp::{BulkRecipient, ReplyMode, build_reply_message, expand_mail_merge};
 
 use crate::client::DaemonClient;
+use crate::config::ClientTarget;
 use crate::error::CliError;
 
 /// 面向 Daemon 的薄客户端子命令。
@@ -222,8 +223,8 @@ pub enum ClientCommand {
 ///
 /// 这里只做参数校验、转发请求和渲染输出，不包含任何邮件业务逻辑。
 #[allow(clippy::too_many_lines)]
-pub async fn execute(socket_path: PathBuf, json: bool, cmd: ClientCommand) -> Result<(), CliError> {
-    let client = DaemonClient::new(socket_path);
+pub async fn execute(target: ClientTarget, json: bool, cmd: ClientCommand) -> Result<(), CliError> {
+    let client = DaemonClient::from_target(target)?;
     match cmd {
         ClientCommand::Ping => print_response(&client.request(Request::Ping).await?, json),
         ClientCommand::Status => print_response(&client.request(Request::Status).await?, json),

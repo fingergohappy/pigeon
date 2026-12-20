@@ -1,0 +1,26 @@
+# 远程 HTTP + 本机 Unix Socket 双栈配置示例
+#
+# 先生成高强度 Token（严禁放明文进配置文件，权限必须 0600）：
+#   mkdir -p ~/.pigeon
+#   openssl rand -hex 32 > ~/.pigeon/api.token
+#   chmod 600 ~/.pigeon/api.token
+#
+# 强烈建议仅绑定回环地址 `127.0.0.1:7878` 或 Tailscale/WireGuard 内网 IP（如 `100.64.0.10:7878`），
+# 切勿在无 TLS 反代情况下把端口暴露到公网。
+
+# ==================== 服务端配置（跑 pigeon daemon 的机器） ====================
+[server]
+# 可选值：local（仅 Unix Socket，默认） / http（仅 HTTP 端口） / both（两者同时开启）
+mode = "both"
+listen = "127.0.0.1:7878"
+api_token_file = "/home/finger/.pigeon/api.token"
+# 也可以改用环境变量：
+# api_token_env = "PIGEON_API_TOKEN"
+
+# ==================== 客户端配置（远程调用方机器的 ~/.pigeon/config.toml） ====================
+[client]
+# 可选值：local（连本机 Unix Socket） / http（连远程 Daemon HTTP API）
+mode = "http"
+url = "http://127.0.0.1:7878"
+token_file = "/home/finger/.pigeon/api.token"
+# 临时切回本机可用：pigeon --client-mode local status 或 pigeon --socket /path/to.sock status

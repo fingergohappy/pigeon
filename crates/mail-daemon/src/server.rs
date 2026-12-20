@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
@@ -30,10 +31,11 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, info, warn};
 
-use crate::accounts_config::{AccountConfig, SecretSourceConfig};
+use crate::accounts_config::{AccountConfig, SecretSourceConfig, ServerTransportMode};
 use crate::actor::{ActorOptions, ActorRegistry, spawn_account_actor_with_options};
-use crate::config::{DaemonConfig, StoreLocation};
+use crate::config::{DEFAULT_HTTP_LISTEN, DaemonConfig, StoreLocation};
 use crate::event_bus::EventBus;
+use crate::http_server::{http_accept_loop, validate_http_bind_security};
 use crate::outbox_worker::{AccountSenderEntry, SenderRegistry, spawn_outbox_worker};
 use crate::secret_store::MultiBackendSecretStore;
 
@@ -66,20 +68,21 @@ impl Drop for SocketGuard {
 }
 
 /// 服务端共享只读状态（全部字段天然无锁或内部异步同步）。
-struct ServerState {
-    pid: u32,
-    started_at: Instant,
-    socket_path: String,
-    event_bus: EventBus,
-    store: AsyncMailStore,
-    actors: ActorRegistry,
-    outbox_notify: Arc<Notify>,
-    shutdown: CancellationToken,
+pub(crate) struct ServerState {
+    pub(crate) pid: u32,
+    pub(crate) started_at: Instant,
+    pub(crate) socket_path: String,
+    pub(crate) event_bus: EventBus,
+    pub(crate) store: AsyncMailStore,
+    pub(crate) actors: ActorRegistry,
+    pub(crate) outbox_notify: Arc<Notify>,
+    pub(crate) shutdown: CancellationToken,
 }
 
 /// 已启动的 Daemon 实例句柄，便于嵌入调用与异步集成测试。
 pub struct DaemonHandle {
     socket_path: PathBuf,
+    http_addr: Option<SocketAddr>,
     event_bus: EventBus,
     store: AsyncMailStore,
     shutdown: CancellationToken,
@@ -91,6 +94,12 @@ impl DaemonHandle {
     #[must_use]
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+
+    /// 若开启了 `HTTP` 监听，返回实际绑定的 `SocketAddr`。
+    #[must_use]
+    pub fn http_addr(&self) -> Option<SocketAddr> {
+        self.http_addr
     }
 
     /// 返回事件总线克隆句柄，供外部模块或测试发布事件。
@@ -472,7 +481,8 @@ where
     start_inner(config, store, event_bus, shutdown, tracker, actors, senders).await
 }
 
-/// 完成 Socket 准备、共享状态组装、Outbox Worker 启动与后台 `accept_loop` 启动。
+/// 完成传输层准备（本机 Unix Socket / `HTTP` / 双栈）、Outbox Worker 与监听循环启动。
+#[allow(clippy::too_many_lines)]
 async fn start_inner(
     config: DaemonConfig,
     store: AsyncMailStore,
@@ -482,14 +492,44 @@ async fn start_inner(
     actors: ActorRegistry,
     senders: SenderRegistry,
 ) -> Result<DaemonHandle, MailError> {
-    prepare_socket_path(&config.socket_path).await?;
-    let listener = UnixListener::bind(&config.socket_path).map_err(|err| {
-        MailError::Internal(format!(
-            "failed to bind socket `{}`: {err}",
-            config.socket_path.display()
-        ))
-    })?;
-    restrict_socket_permissions(&config.socket_path)?;
+    let enable_unix = matches!(
+        config.transport_mode,
+        ServerTransportMode::Local | ServerTransportMode::Both
+    );
+    let enable_http = matches!(
+        config.transport_mode,
+        ServerTransportMode::Http | ServerTransportMode::Both
+    );
+
+    let http_listener = if enable_http {
+        let listen_str = config.http_listen.as_deref().unwrap_or(DEFAULT_HTTP_LISTEN);
+        let listener = tokio::net::TcpListener::bind(listen_str)
+            .await
+            .map_err(|err| {
+                MailError::Internal(format!("failed to bind HTTP `{listen_str}`: {err}"))
+            })?;
+        let local_addr = listener.local_addr().map_err(|err| {
+            MailError::Internal(format!("failed to inspect HTTP local_addr: {err}"))
+        })?;
+        validate_http_bind_security(&local_addr, config.http_token.is_some())?;
+        Some((listener, local_addr))
+    } else {
+        None
+    };
+
+    let unix_listener = if enable_unix {
+        prepare_socket_path(&config.socket_path).await?;
+        let listener = UnixListener::bind(&config.socket_path).map_err(|err| {
+            MailError::Internal(format!(
+                "failed to bind socket `{}`: {err}",
+                config.socket_path.display()
+            ))
+        })?;
+        restrict_socket_permissions(&config.socket_path)?;
+        Some((listener, SocketGuard::new(config.socket_path.clone())))
+    } else {
+        None
+    };
 
     let outbox_notify = spawn_outbox_worker(
         store.clone(),
@@ -501,10 +541,13 @@ async fn start_inner(
     );
 
     let pid = process::id();
-    let socket_path_str = config.socket_path.display().to_string();
+    let http_addr = http_listener.as_ref().map(|(_, addr)| *addr);
+    let socket_path_str = if enable_unix {
+        config.socket_path.display().to_string()
+    } else {
+        String::new()
+    };
 
-    // 把只读/内部同步的共享状态装进 `Arc`（原子引用计数指针），
-    // 这样后面每个客户端连接协程都能零拷贝共享同一份状态，无需 `Mutex`。
     let state = Arc::new(ServerState {
         pid,
         started_at: Instant::now(),
@@ -516,18 +559,54 @@ async fn start_inner(
         shutdown: shutdown.clone(),
     });
 
-    // 把 Socket 守卫的所有权交给后台 accept 循环：循环彻底退出时才会删除 .sock 文件。
-    let guard = SocketGuard::new(config.socket_path.clone());
     event_bus.publish(Event::DaemonReady { pid });
     info!(
         pid,
-        socket = %config.socket_path.display(),
+        mode = ?config.transport_mode,
+        socket = if enable_unix {
+            config.socket_path.display().to_string()
+        } else {
+            "-".to_owned()
+        },
+        http = http_addr.map_or_else(|| "-".to_owned(), |a| a.to_string()),
         "pigeon daemon listening"
     );
 
-    let accept_task = tokio::spawn(accept_loop(listener, state, guard, tracker));
+    let unix_task = unix_listener.map(|(listener, guard)| {
+        let s = Arc::clone(&state);
+        let t = tracker.clone();
+        tokio::spawn(accept_loop(listener, s, guard, t))
+    });
+    let http_task = http_listener.map(|(listener, _addr)| {
+        let s = Arc::clone(&state);
+        let t = tracker.clone();
+        let tok = config.http_token.clone();
+        tokio::spawn(http_accept_loop(listener, s, tok, t))
+    });
+
+    let accept_task = tokio::spawn(async move {
+        if let Some(task) = unix_task {
+            let _ = task.await;
+        }
+        if let Some(task) = http_task {
+            let _ = task.await;
+        }
+        // 所有监听循环停止后，统一关闭 TaskTracker 并有界排空全部在途任务。
+        tracker.close();
+        if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, tracker.wait())
+            .await
+            .is_err()
+        {
+            warn!(
+                timeout_secs = SHUTDOWN_DRAIN_TIMEOUT.as_secs(),
+                "timed out waiting for active tasks to drain"
+            );
+        }
+    });
+
     Ok(DaemonHandle {
         socket_path: config.socket_path,
+        http_addr,
         event_bus,
         store,
         shutdown,
@@ -668,18 +747,6 @@ async fn accept_loop(
             }
         }
     }
-
-    // 停止接收新任务，并在超时上限内等待所有已接单的连接任务优雅收尾。
-    tracker.close();
-    if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, tracker.wait())
-        .await
-        .is_err()
-    {
-        warn!(
-            timeout_secs = SHUTDOWN_DRAIN_TIMEOUT.as_secs(),
-            "timed out waiting for active client connections to drain"
-        );
-    }
 }
 
 /// 处理单个客户端连接：有界读取一帧请求 → 解码与版本检查 → 分发到对应分支。
@@ -758,7 +825,11 @@ async fn handle_connection(stream: UnixStream, state: Arc<ServerState>) -> io::R
 
 /// 分发单次请求-响应类 RPC 命令，统一返回 [`ResponseEnvelope`]。
 #[allow(clippy::too_many_lines)]
-async fn dispatch_request(req_id: u64, request: Request, state: &ServerState) -> ResponseEnvelope {
+pub(crate) async fn dispatch_request(
+    req_id: u64,
+    request: Request,
+    state: &ServerState,
+) -> ResponseEnvelope {
     let result = match request {
         Request::Ping => Ok(Response::Pong {
             pid: state.pid,
@@ -1050,7 +1121,7 @@ async fn write_frame<T: serde::Serialize>(
 }
 
 /// 将编解码错误转换为可经由 IPC 返回的结构化 `RpcError`（统一映射为输入错误退出码 `2`）。
-fn codec_error_to_rpc_error(err: &CodecError) -> RpcError {
+pub(crate) fn codec_error_to_rpc_error(err: &CodecError) -> RpcError {
     let code = match err {
         CodecError::FrameTooLarge { .. } => "FRAME_TOO_LARGE",
         CodecError::InvalidJson(_) => "INVALID_JSON",
