@@ -73,7 +73,7 @@
 | `crates/pigeon` | ✅ M1 | 单二进制入口：串联 `pigeon daemon` 与 `pigeon <cmd>`，保持 CLI 与 Daemon 编译期隔离 | `mail-cli`, `mail-daemon` |
 | `crates/mail-store` | ✅ M2 | 本地缓存与持久化：SQLite (WAL + FTS5 全文检索)、Schema 迁移、同步游标（`UIDVALIDITY`/`UIDNEXT`/`MODSEQ`）、Outbox 状态机与专用 DB 线程 | `rusqlite` (`bundled`), `tokio` (`mpsc`/`oneshot`) |
 | `crates/mail-imap` | ✅ M3 | 全异步 IMAP 客户端（纯 `rustls` + `ring`）、RFC 6154 `SPECIAL-USE`、原位 `\Draft \Seen` 写入、MIME 构造与解析；M5 接入 `IMAP IDLE` 与 `CONDSTORE` | `async-imap`, `rustls`, `mail-parser` |
-| `crates/mail-smtp` | ⬜ M4 | 全异步 SMTP 传输、完整 MIME / 附件 / 线程头构造 | `lettre`, `rustls` |
+| `crates/mail-smtp` | ✅ M4 | 全异步 SMTP 传输（`lettre` 纯 `rustls`，465/587）、完整 MIME/附件/线程回复构造与群发模板展开 | `lettre`, `rustls` |
 | `crates/mail-jmap` | ⬜ M6 | JMAP (RFC 8620/8621) 原生异步实现（后续扩展） | `reqwest` (`rustls`) / SSE EventSource |
 
 ### 关键架构决策
@@ -112,7 +112,7 @@
 | **M1 常驻通讯** | ✅ `m1` | `mail-daemon` + `mail-cli` + 单二进制 `pigeon`（`ping`/`status`/`watch`/`shutdown`）+ 优雅退出 | `tokio`、`select!`、`Arc`、`broadcast`、`CancellationToken`、`Drop` RAII、`clap` | `pigeon/src/main.rs` → `commands.rs` → `client.rs` → `event_bus.rs` → `server.rs` |
 | **M2 本地存储与全文检索** | ✅ `m2` | `mail-store`：SQLite WAL + FTS5 全文搜索 + Schema 迁移 + 同步游标与 Outbox 状态表 + 接入 Daemon | `rusqlite` 事务、**异步 Tokio 桥接同步 SQLite（专用线程 + `mpsc`/`oneshot`）** | `migrations.rs` → `outbox.rs` → `store.rs` → `async_store.rs` |
 | **M3 账号配置与 IMAP 收信** | ✅ `m3` | TOML 配置 + 跨平台 `SecretStore`（`env` / `0600` 文件 / `command`）+ `AccountActor` + `mail-imap`（RFC 6154、目录/列表/正文、移动、原位 `\Draft \Seen` 草稿）+ CLI 全命令 | Actor 并发模型（`mpsc` + `oneshot` + `watch`）、`&mut self` 无锁独占连接、`rustls`、`mail-parser` MIME 解析 | `accounts_config.rs` → `secret_store.rs` → `actor.rs` → `mail-imap/src/draft.rs` → `mail-imap/src/client.rs` |
-| **M4 SMTP 发信与幂等队列** | ⬜ `m4` | `mail-smtp`（`lettre` 隐式 TLS `465` / STARTTLS `587`、MIME/附件、线程头 `In-Reply-To`/`References`）+ Outbox Worker 幂等执行 + `--save-to` + 群发限速断点续发 + CLI `send`/`reply`/`bulk-send` | 后台 Worker 调度、幂等状态机流转、退避重试 | 待 M4 完成后补齐 |
+| **M4 SMTP 发信与幂等队列** | ✅ `m4` | `mail-smtp`（`lettre` 隐式 TLS `465` / STARTTLS `587`、MIME/附件、线程头 `In-Reply-To`/`References`）+ Outbox Worker 幂等执行 + `--save-to` + 群发限速断点续发 + CLI `send`/`reply`/`bulk-send` | 后台 Worker 调度、`DynSender` 抽象、幂等状态机流转、限速 | `mail-smtp/src/reply.rs` → `merge.rs` → `client.rs` → `outbox_worker.rs` |
 | **M5 实时推送与断线自愈** | ⬜ `m5` | `IMAP IDLE` 接通 `EventBus`（`watch --json` 推送真实新邮件）+ 心跳防半开假死 + 断线重连与 `UIDVALIDITY`/`CONDSTORE` 对账 | 复杂 `tokio::select!` 状态机、长连接自愈 | 待 M5 完成后补齐 |
 | **M6 OAuth2 / 多协议与 Linux 发布** | ⬜ `m6` | Google / Microsoft OAuth2（`XOAUTH2` + `refresh_token` 自动续期 + 无头授权引导 CLI）+ JMAP / Gmail REST API / Microsoft Graph API 后端 + `systemd` unit 部署示例 + Release LTO 优化与 Linux 交叉编译发布 | OAuth2 续期状态机、零成本多后端抽象（`MailBackend`）、打包优化 | 待 M6 完成后补齐 |
 

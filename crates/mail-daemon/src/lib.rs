@@ -4,18 +4,20 @@ pub mod accounts_config;
 pub mod actor;
 pub mod config;
 pub mod event_bus;
+pub mod outbox_worker;
 pub mod secret_store;
 pub mod server;
 
 pub use accounts_config::{
-    AccountConfig, ImapAccountConfig, PigeonConfig, SecretSourceConfig, default_config_path,
-    load_config_or_default, parse_config_toml,
+    AccountConfig, ImapAccountConfig, PigeonConfig, SecretSourceConfig, SmtpAccountConfig,
+    default_config_path, load_config_or_default, parse_config_toml,
 };
 pub use actor::{AccountHandle, ActorRegistry, spawn_account_actor};
 pub use config::{DEFAULT_EVENT_BUS_CAPACITY, DaemonConfig, StoreLocation};
 pub use event_bus::EventBus;
+pub use outbox_worker::{AccountSenderEntry, DynSender, SenderRegistry, spawn_outbox_worker};
 pub use secret_store::MultiBackendSecretStore;
-pub use server::{DaemonHandle, run, start, start_with_registry};
+pub use server::{DaemonHandle, run, start, start_with_actors_and_senders, start_with_registry};
 
 #[cfg(test)]
 mod tests {
@@ -472,6 +474,221 @@ var = "PIGEON_TEST_UNUSED_VAR"
         {
             std::future::ready(Ok(Some(MessageUid::new(77).unwrap())))
         }
+
+        fn append_message(
+            &mut self,
+            folder: Option<&FolderPath>,
+            _raw_rfc5322: &[u8],
+        ) -> impl std::future::Future<Output = Result<(FolderPath, MessageUid), MailError>> + Send
+        {
+            let target = folder
+                .cloned()
+                .unwrap_or_else(|| FolderPath::new("Sent").unwrap());
+            std::future::ready(Ok((target, MessageUid::new(88).unwrap())))
+        }
+    }
+
+    struct FlakyArchiveBackend {
+        fail_first: bool,
+        append_calls: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    impl mail_core::MailBackend for FlakyArchiveBackend {
+        fn list_folders(
+            &mut self,
+        ) -> impl std::future::Future<Output = Result<Vec<Folder>, MailError>> + Send {
+            std::future::ready(Ok(Vec::new()))
+        }
+
+        fn fetch_summaries(
+            &mut self,
+            _folder: &FolderPath,
+            _limit: u32,
+            _offset: u32,
+        ) -> impl std::future::Future<Output = Result<Vec<MessageSummary>, MailError>> + Send
+        {
+            std::future::ready(Ok(Vec::new()))
+        }
+
+        fn fetch_message(
+            &mut self,
+            folder: &FolderPath,
+            uid: MessageUid,
+        ) -> impl std::future::Future<Output = Result<MessageDetail, MailError>> + Send {
+            std::future::ready(Err(MailError::MessageNotFound {
+                folder: folder.clone(),
+                uid,
+            }))
+        }
+
+        fn save_draft(
+            &mut self,
+            folder: Option<&FolderPath>,
+            _message: &OutgoingMessage,
+        ) -> impl std::future::Future<Output = Result<(FolderPath, MessageUid), MailError>> + Send
+        {
+            let target = folder
+                .cloned()
+                .unwrap_or_else(|| FolderPath::new("Drafts").unwrap());
+            std::future::ready(Ok((target, MessageUid::new(1).unwrap())))
+        }
+
+        fn move_message(
+            &mut self,
+            _from: &FolderPath,
+            _uid: MessageUid,
+            _to: &FolderPath,
+        ) -> impl std::future::Future<Output = Result<Option<MessageUid>, MailError>> + Send
+        {
+            std::future::ready(Ok(None))
+        }
+
+        fn append_message(
+            &mut self,
+            folder: Option<&FolderPath>,
+            _raw_rfc5322: &[u8],
+        ) -> impl std::future::Future<Output = Result<(FolderPath, MessageUid), MailError>> + Send
+        {
+            self.append_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail_first {
+                self.fail_first = false;
+                std::future::ready(Err(MailError::ConnectionFailed {
+                    reason: "transient imap append failure".to_owned(),
+                }))
+            } else {
+                let target = folder
+                    .cloned()
+                    .unwrap_or_else(|| FolderPath::new("Sent").unwrap());
+                std::future::ready(Ok((target, MessageUid::new(99).unwrap())))
+            }
+        }
+    }
+
+    struct CountingSender {
+        send_calls: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    impl mail_core::MailSender for CountingSender {
+        fn send(
+            &self,
+            _message: &OutgoingMessage,
+        ) -> impl std::future::Future<Output = Result<Vec<u8>, MailError>> + Send {
+            self.send_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::ready(Ok(
+                b"From: alice@example.com\r\nSubject: Hi\r\n\r\nBody".to_vec()
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn outbox_worker_sends_once_and_recovers_archive_without_resending_smtp() {
+        let sock = temp_socket_path("outbox-worker");
+        let acc_id = AccountId::new("work").unwrap();
+        let send_calls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let append_calls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+
+        let acc_clone = acc_id.clone();
+        let send_clone = std::sync::Arc::clone(&send_calls);
+        let append_clone = std::sync::Arc::clone(&append_calls);
+        let handle = start_with_actors_and_senders(
+            DaemonConfig::in_memory(sock.clone()),
+            move |store, bus, shutdown, tracker| {
+                let mut actor_map = std::collections::HashMap::new();
+                let backend = FlakyArchiveBackend {
+                    fail_first: true,
+                    append_calls: append_clone,
+                };
+                let actor_handle = spawn_account_actor(
+                    acc_clone.clone(),
+                    backend,
+                    store.clone(),
+                    bus.clone(),
+                    shutdown.clone(),
+                    tracker,
+                );
+                actor_map.insert(acc_clone.clone(), actor_handle);
+
+                let mut sender_map = std::collections::HashMap::new();
+                sender_map.insert(
+                    acc_clone,
+                    AccountSenderEntry {
+                        sender: std::sync::Arc::new(CountingSender {
+                            send_calls: send_clone,
+                        }),
+                        rate_limit: std::time::Duration::ZERO,
+                    },
+                );
+                (
+                    ActorRegistry::new(actor_map, Vec::new()),
+                    SenderRegistry::new(sender_map),
+                )
+            },
+        )
+        .await
+        .unwrap();
+
+        handle
+            .store()
+            .upsert_account(AccountSummary {
+                id: acc_id.clone(),
+                display_name: "Work".to_owned(),
+                email: EmailAddress::address_only("alice@example.com").unwrap(),
+                protocol: ProtocolKind::ImapSmtp,
+            })
+            .await
+            .unwrap();
+
+        let key = IdempotencyKey::new("once-only-1").unwrap();
+        let msg = OutgoingMessage {
+            from: None,
+            to: vec![EmailAddress::address_only("bob@example.com").unwrap()],
+            cc: vec![],
+            bcc: vec![],
+            subject: "Idempotent".to_owned(),
+            text_body: Some("hello".to_owned()),
+            html_body: None,
+            in_reply_to: None,
+            references: vec![],
+            attachments: vec![],
+            save_to: None,
+        };
+        let queued = send_request(
+            &sock,
+            1,
+            Request::SendMessage {
+                account: acc_id,
+                idempotency_key: key,
+                message: Box::new(msg),
+            },
+        )
+        .await;
+        let outbox_id = match queued.result {
+            ResponseResult::Ok {
+                data: Response::SendQueued { outbox_id, .. },
+            } => outbox_id,
+            other => panic!("unexpected response: {other:?}"),
+        };
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut final_status = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(rec) = handle.store().get_outbox(outbox_id).await.unwrap()
+                && rec.status == OutboxStatus::ArchivedInSent
+            {
+                final_status = Some(rec.status);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(final_status, Some(OutboxStatus::ArchivedInSent));
+        // 核心铁律：SMTP 仅调用过 1 次，归档失败后只重试了第 2 次归档！
+        assert_eq!(send_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(append_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        handle.shutdown();
+        handle.wait().await.unwrap();
     }
 
     #[allow(clippy::too_many_lines)]

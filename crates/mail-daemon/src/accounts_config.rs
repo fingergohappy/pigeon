@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use mail_core::{AccountId, AccountSummary, EmailAddress, MailError, ProtocolKind};
 use mail_imap::{ImapConfig, ImapSecurity};
+use mail_smtp::{SmtpAuthMethod, SmtpConfig, SmtpSecurity};
 use serde::{Deserialize, Serialize};
 
 /// 解析默认的 TOML 配置文件路径。
@@ -50,6 +51,8 @@ pub struct AccountConfig {
     pub protocol: ProtocolKind,
     /// IMAP 服务器连接参数。
     pub imap: ImapAccountConfig,
+    /// 可选 SMTP 发信参数（未配置时仍可收信与写草稿）。
+    pub smtp: Option<SmtpAccountConfig>,
     /// 跨平台凭证来源描述（无明文密码）。
     pub secret: SecretSourceConfig,
 }
@@ -87,6 +90,47 @@ impl AccountConfig {
             connect_timeout_secs: self.imap.connect_timeout_secs,
         }
     }
+
+    /// 若配置了 `[accounts.smtp]`，则转为 `mail-smtp` 所需的 [`SmtpConfig`]。
+    #[must_use]
+    pub fn to_smtp_config(&self, auth_method: SmtpAuthMethod) -> Option<SmtpConfig> {
+        let smtp = self.smtp.as_ref()?;
+        let username = smtp
+            .username
+            .clone()
+            .unwrap_or_else(|| self.email.address().to_owned());
+        Some(SmtpConfig {
+            host: smtp.host.clone(),
+            port: smtp.port,
+            username,
+            email: self.email.clone(),
+            security: smtp.security,
+            auth_method,
+            rate_limit_ms: smtp.rate_limit_ms,
+            connect_timeout_secs: smtp.connect_timeout_secs,
+        })
+    }
+}
+
+/// TOML 中的 SMTP 发信参数。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SmtpAccountConfig {
+    /// SMTP 服务器主机名。
+    pub host: String,
+    /// SMTP 端口（隐式 TLS 默认 `465`，STARTTLS 常用 `587`）。
+    #[serde(default = "default_smtp_port")]
+    pub port: u16,
+    /// 可选登录用户名；省略时默认取账号 `email`。
+    pub username: Option<String>,
+    /// 传输安全模式（`implicit_tls` / `start_tls` / `plaintext`）。
+    #[serde(default)]
+    pub security: SmtpSecurity,
+    /// 连续发信最小间隔（毫秒，默认 `1000`）。
+    #[serde(default = "default_rate_limit_ms")]
+    pub rate_limit_ms: u64,
+    /// 连接超时秒数（默认 `15`）。
+    #[serde(default = "default_connect_timeout")]
+    pub connect_timeout_secs: u64,
 }
 
 /// TOML 中的 IMAP 连接参数。
@@ -165,4 +209,12 @@ const fn default_true() -> bool {
 
 const fn default_connect_timeout() -> u64 {
     15
+}
+
+const fn default_smtp_port() -> u16 {
+    465
+}
+
+const fn default_rate_limit_ms() -> u64 {
+    1000
 }

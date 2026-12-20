@@ -11,6 +11,7 @@ workspace = true
 mail-core.workspace = true
 mail-imap.workspace = true
 mail-protocol.workspace = true
+mail-smtp.workspace = true
 mail-store.workspace = true
 serde.workspace = true
 time.workspace = true

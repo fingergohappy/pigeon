@@ -24,7 +24,7 @@ use tracing::{debug, info};
 use crate::config::{ImapConfig, ImapSecurity};
 use crate::draft::build_raw_draft;
 use crate::parser::{map_imap_flag, parse_raw_message};
-use crate::special_use::{detect_special_use, find_drafts_folder};
+use crate::special_use::{detect_special_use, find_drafts_folder, find_sent_folder};
 
 /// 内部传输层会话枚举：按配置选择隐式 TLS 或明文 TCP。
 enum ImapSession {
@@ -243,6 +243,37 @@ impl MailBackend for ImapBackend {
         }
         res
     }
+
+    async fn append_message(
+        &mut self,
+        folder: Option<&FolderPath>,
+        raw_rfc5322: &[u8],
+    ) -> Result<(FolderPath, MessageUid), MailError> {
+        let target_folder = if let Some(path) = folder.cloned() {
+            path
+        } else {
+            let folders = self.list_folders().await?;
+            find_sent_folder(&folders).ok_or_else(|| {
+                MailError::FolderNotFound(
+                    FolderPath::new("Sent").unwrap_or_else(|_| unreachable!()),
+                )
+            })?
+        };
+
+        let session = self.ensure_connected().await?;
+        let res = match session {
+            ImapSession::Tls(s) => {
+                append_with_flags_inner(s, &target_folder, "(\\Seen)", raw_rfc5322).await
+            }
+            ImapSession::Plain(s) => {
+                append_with_flags_inner(s, &target_folder, "(\\Seen)", raw_rfc5322).await
+            }
+        };
+        if res.is_err() {
+            self.reset_session();
+        }
+        res.map(|uid| (target_folder, uid))
+    }
 }
 
 /// 构建纯 `rustls` 客户端配置（显式使用 `ring` 密码学 provider + Mozilla 根证书）。
@@ -393,8 +424,6 @@ where
 }
 
 /// 泛型实现原位写入标准草稿：`APPEND <drafts> (\Draft \Seen) <mime bytes>`。
-///
-/// 写入成功后检查草稿箱最高 UID，保证返回尽可能准确的草稿 UID。
 async fn append_draft_inner<T>(
     session: &mut Session<T>,
     folder: &FolderPath,
@@ -403,8 +432,21 @@ async fn append_draft_inner<T>(
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
+    append_with_flags_inner(session, folder, "(\\Draft \\Seen)", raw_draft).await
+}
+
+/// 泛型实现带自定义 IMAP Flags 的 `APPEND` 并返回写入后的 UID。
+async fn append_with_flags_inner<T>(
+    session: &mut Session<T>,
+    folder: &FolderPath,
+    flags: &str,
+    raw_bytes: &[u8],
+) -> Result<MessageUid, MailError>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
     session
-        .append(folder.as_str(), Some("(\\Draft \\Seen)"), None, raw_draft)
+        .append(folder.as_str(), Some(flags), None, raw_bytes)
         .await
         .map_err(imap_err)?;
 

@@ -58,6 +58,36 @@ pub fn find_drafts_folder(folders: &[Folder]) -> Option<FolderPath> {
         .map(|f| f.path.clone())
 }
 
+/// 在目录列表中定位已发送箱：优先 RFC 6154 `SpecialUse::Sent`，否则按常见名称兜底。
+#[must_use]
+pub fn find_sent_folder(folders: &[Folder]) -> Option<FolderPath> {
+    const FALLBACK_NAMES: &[&str] = &[
+        "Sent",
+        "Sent Messages",
+        "Sent Items",
+        "[Gmail]/Sent Mail",
+        "INBOX.Sent",
+        "已发送",
+    ];
+
+    if let Some(folder) = folders
+        .iter()
+        .find(|f| f.selectable && f.special_use == Some(SpecialUse::Sent))
+    {
+        return Some(folder.path.clone());
+    }
+
+    folders
+        .iter()
+        .find(|f| {
+            f.selectable
+                && FALLBACK_NAMES
+                    .iter()
+                    .any(|name| f.path.as_str().eq_ignore_ascii_case(name))
+        })
+        .map(|f| f.path.clone())
+}
+
 /// 兼容部分旧版服务器把 RFC 6154 属性作为自定义字符串返回的场景。
 fn match_special_use_name(raw: &str) -> Option<SpecialUse> {
     let lower = raw.trim_start_matches('\\').to_ascii_lowercase();

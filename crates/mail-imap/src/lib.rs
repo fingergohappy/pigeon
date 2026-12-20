@@ -10,7 +10,7 @@ pub use client::ImapBackend;
 pub use config::{ImapConfig, ImapSecurity};
 pub use draft::build_raw_draft;
 pub use parser::{map_imap_flag, parse_raw_message};
-pub use special_use::{detect_special_use, find_drafts_folder};
+pub use special_use::{detect_special_use, find_drafts_folder, find_sent_folder};
 
 #[cfg(test)]
 mod tests {

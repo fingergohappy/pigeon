@@ -15,9 +15,11 @@ use mail_protocol::{
     PROTOCOL_VERSION, Request, RequestEnvelope, Response, ResponseEnvelope, RpcError, decode_line,
     encode_line,
 };
+use mail_smtp::{SmtpAuthMethod, SmtpSender};
 use mail_store::AsyncMailStore;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -27,6 +29,7 @@ use tracing::{debug, info, warn};
 use crate::actor::{ActorRegistry, spawn_account_actor};
 use crate::config::{DaemonConfig, StoreLocation};
 use crate::event_bus::EventBus;
+use crate::outbox_worker::{AccountSenderEntry, SenderRegistry, spawn_outbox_worker};
 use crate::secret_store::MultiBackendSecretStore;
 
 /// 优雅退出时等待在途连接排空的超时时间。
@@ -65,6 +68,7 @@ struct ServerState {
     event_bus: EventBus,
     store: AsyncMailStore,
     actors: ActorRegistry,
+    outbox_notify: Arc<Notify>,
     shutdown: CancellationToken,
 }
 
@@ -130,9 +134,10 @@ pub async fn start(config: DaemonConfig) -> Result<DaemonHandle, MailError> {
     let shutdown = CancellationToken::new();
     let tracker = TaskTracker::new();
 
-    // 根据 TOML 配置构建跨平台 SecretStore 并拉起对应账号 Actor。
+    // 根据 TOML 配置构建跨平台 SecretStore 并拉起对应账号 Actor 与 SMTP Sender。
     let secret_store = MultiBackendSecretStore::from_accounts(&config.accounts);
     let mut handles = HashMap::new();
+    let mut sender_entries = HashMap::new();
     let mut offline_errors = Vec::new();
 
     for acc in &config.accounts {
@@ -147,6 +152,12 @@ pub async fn start(config: DaemonConfig) -> Result<DaemonHandle, MailError> {
         }
         match secret_store.get_secret(&acc.id) {
             Ok(Some(secret)) => {
+                if let Some(smtp_cfg) = acc.to_smtp_config(SmtpAuthMethod::Password) {
+                    let rate_limit = Duration::from_millis(smtp_cfg.rate_limit_ms);
+                    let sender = Arc::new(SmtpSender::new(smtp_cfg, secret.clone()));
+                    sender_entries
+                        .insert(acc.id.clone(), AccountSenderEntry { sender, rate_limit });
+                }
                 let backend = ImapBackend::new(acc.id.clone(), acc.to_imap_config(), secret);
                 let handle = spawn_account_actor(
                     acc.id.clone(),
@@ -178,7 +189,8 @@ pub async fn start(config: DaemonConfig) -> Result<DaemonHandle, MailError> {
     }
 
     let actors = ActorRegistry::new(handles, offline_errors);
-    start_inner(config, store, event_bus, shutdown, tracker, actors).await
+    let senders = SenderRegistry::new(sender_entries);
+    start_inner(config, store, event_bus, shutdown, tracker, actors, senders).await
 }
 
 /// 允许集成测试注入自定义的 `AccountHandle`（如内存 `FakeMailBackend`），跳过真实网络。
@@ -197,10 +209,43 @@ where
     let shutdown = CancellationToken::new();
     let tracker = TaskTracker::new();
     let actors = build_actors(&store, &event_bus, &shutdown, &tracker);
-    start_inner(config, store, event_bus, shutdown, tracker, actors).await
+    start_inner(
+        config,
+        store,
+        event_bus,
+        shutdown,
+        tracker,
+        actors,
+        SenderRegistry::default(),
+    )
+    .await
 }
 
-/// 完成 Socket 准备、共享状态组装与后台 `accept_loop` 启动。
+/// 允许集成测试同时注入自定义 Actor 注册表与发信器注册表。
+pub async fn start_with_actors_and_senders<F>(
+    config: DaemonConfig,
+    build: F,
+) -> Result<DaemonHandle, MailError>
+where
+    F: FnOnce(
+        &AsyncMailStore,
+        &EventBus,
+        &CancellationToken,
+        &TaskTracker,
+    ) -> (ActorRegistry, SenderRegistry),
+{
+    let store = match &config.store {
+        StoreLocation::File(path) => AsyncMailStore::open(path.clone()).await?,
+        StoreLocation::Memory => AsyncMailStore::open_in_memory().await?,
+    };
+    let event_bus = EventBus::new(config.event_bus_capacity);
+    let shutdown = CancellationToken::new();
+    let tracker = TaskTracker::new();
+    let (actors, senders) = build(&store, &event_bus, &shutdown, &tracker);
+    start_inner(config, store, event_bus, shutdown, tracker, actors, senders).await
+}
+
+/// 完成 Socket 准备、共享状态组装、Outbox Worker 启动与后台 `accept_loop` 启动。
 async fn start_inner(
     config: DaemonConfig,
     store: AsyncMailStore,
@@ -208,6 +253,7 @@ async fn start_inner(
     shutdown: CancellationToken,
     tracker: TaskTracker,
     actors: ActorRegistry,
+    senders: SenderRegistry,
 ) -> Result<DaemonHandle, MailError> {
     prepare_socket_path(&config.socket_path).await?;
     let listener = UnixListener::bind(&config.socket_path).map_err(|err| {
@@ -217,6 +263,15 @@ async fn start_inner(
         ))
     })?;
     restrict_socket_permissions(&config.socket_path)?;
+
+    let outbox_notify = spawn_outbox_worker(
+        store.clone(),
+        actors.clone(),
+        senders,
+        event_bus.clone(),
+        shutdown.clone(),
+        &tracker,
+    );
 
     let pid = process::id();
     let socket_path_str = config.socket_path.display().to_string();
@@ -230,6 +285,7 @@ async fn start_inner(
         event_bus: event_bus.clone(),
         store: store.clone(),
         actors,
+        outbox_notify,
         shutdown: shutdown.clone(),
     });
 
@@ -573,7 +629,7 @@ async fn dispatch_request(req_id: u64, request: Request, state: &ServerState) ->
             idempotency_key,
             message,
         } => {
-            // 先幂等落盘到 Outbox，再向 EventBus 广播状态更新（后续 M4 的 Outbox Worker 会接力发信）。
+            // 先幂等落盘到 Outbox，广播状态更新，再唤醒后台 OutboxWorker 立即执行外发与归档。
             state
                 .store
                 .enqueue_outbox(account.clone(), idempotency_key.clone(), *message)
@@ -584,6 +640,7 @@ async fn dispatch_request(req_id: u64, request: Request, state: &ServerState) ->
                         outbox_id: record.id,
                         status: record.status.clone(),
                     });
+                    state.outbox_notify.notify_one();
                     Response::SendQueued {
                         outbox_id: record.id,
                         idempotency_key,

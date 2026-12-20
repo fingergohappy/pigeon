@@ -1,0 +1,16 @@
+[package]
+name = "mail-smtp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+lettre.workspace = true
+mail-core.workspace = true
+serde.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true

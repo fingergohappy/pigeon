@@ -5,6 +5,7 @@ members = [
     "crates/mail-protocol",
     "crates/mail-store",
     "crates/mail-imap",
+    "crates/mail-smtp",
     "crates/mail-daemon",
     "crates/mail-cli",
     "crates/pigeon",
@@ -20,6 +21,7 @@ async-imap = { version = "0.12", default-features = false, features = ["runtime-
 base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "pool", "hostname", "builder", "tokio1-rustls-tls"] }
 mail-parser = { version = "1", features = ["full_encoding"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["logging", "std", "tls12", "ring"] }
@@ -39,6 +41,7 @@ mail-core = { path = "crates/mail-core" }
 mail-protocol = { path = "crates/mail-protocol" }
 mail-store = { path = "crates/mail-store" }
 mail-imap = { path = "crates/mail-imap" }
+mail-smtp = { path = "crates/mail-smtp" }
 mail-daemon = { path = "crates/mail-daemon" }
 mail-cli = { path = "crates/mail-cli" }
 

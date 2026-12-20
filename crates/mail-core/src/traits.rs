@@ -49,6 +49,27 @@ pub trait MailBackend: Send {
         uid: MessageUid,
         to: &FolderPath,
     ) -> impl Future<Output = Result<Option<MessageUid>, MailError>> + Send;
+
+    /// 将已发送的 RFC 5322 原始邮件以 `\Seen` 标记归档至指定目录（缺省时自动发现 `\Sent`）。
+    ///
+    /// 返回 `(实际写入目录, 新邮件 UID)`。这是 Outbox `Sent -> ArchivedInSent` 阶段的核心能力。
+    fn append_message(
+        &mut self,
+        folder: Option<&FolderPath>,
+        raw_rfc5322: &[u8],
+    ) -> impl Future<Output = Result<(FolderPath, MessageUid), MailError>> + Send;
+}
+
+/// 邮件外发传输层统一异步抽象（SMTP / Gmail API / JMAP）。
+///
+/// 成功后返回实际发出的 RFC 5322 原始字节流，供 Outbox Worker 在 `Sent` 状态之后
+/// 独立归档至 `Sent` 或 `--save-to` 目录（双阶段防重发）。
+pub trait MailSender: Send + Sync {
+    /// 执行一次真正的外发操作，并返回完整 RFC 5322 报文。
+    fn send(
+        &self,
+        message: &OutgoingMessage,
+    ) -> impl Future<Output = Result<Vec<u8>, MailError>> + Send;
 }
 
 /// 操作系统 Keychain / 安全凭证存储抽象。

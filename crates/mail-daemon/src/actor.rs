@@ -51,6 +51,11 @@ enum ActorCommand {
         to: FolderPath,
         reply: oneshot::Sender<Result<Option<MessageUid>, MailError>>,
     },
+    AppendSent {
+        folder: Option<FolderPath>,
+        raw_rfc5322: Vec<u8>,
+        reply: oneshot::Sender<Result<(FolderPath, MessageUid), MailError>>,
+    },
 }
 
 /// 可低成本克隆的账号 Actor 客户端句柄。
@@ -133,6 +138,22 @@ impl AccountHandle {
             from,
             uid,
             to,
+            reply,
+        })
+        .await?;
+        self.recv_reply(rx).await
+    }
+
+    /// 请求远端将已发送邮件归档至 `--save-to` 指定目录或 RFC 6154 `\Sent` 目录。
+    pub async fn append_sent(
+        &self,
+        folder: Option<FolderPath>,
+        raw_rfc5322: Vec<u8>,
+    ) -> Result<(FolderPath, MessageUid), MailError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(ActorCommand::AppendSent {
+            folder,
+            raw_rfc5322,
             reply,
         })
         .await?;
@@ -347,6 +368,16 @@ async fn execute_command<B: MailBackend>(
             reply,
         } => {
             let res = backend.move_message(&from, uid, &to).await;
+            let err = res.as_ref().err().map(ToString::to_string);
+            let _ = reply.send(res);
+            err
+        }
+        ActorCommand::AppendSent {
+            folder,
+            raw_rfc5322,
+            reply,
+        } => {
+            let res = backend.append_message(folder.as_ref(), &raw_rfc5322).await;
             let err = res.as_ref().err().map(ToString::to_string);
             let _ = reply.send(res);
             err

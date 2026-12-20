@@ -5,10 +5,11 @@ use std::path::PathBuf;
 
 use clap::Subcommand;
 use mail_core::{
-    AccountId, AttachmentInput, EmailAddress, FolderPath, MailError, MessageId, MessageUid,
-    OutgoingMessage,
+    AccountId, AttachmentInput, EmailAddress, FolderPath, IdempotencyKey, MailError, MessageId,
+    MessageUid, OutgoingMessage,
 };
 use mail_protocol::{EventEnvelope, Request, Response};
+use mail_smtp::{BulkRecipient, ReplyMode, build_reply_message, expand_mail_merge};
 
 use crate::client::DaemonClient;
 use crate::error::CliError;
@@ -109,11 +110,92 @@ pub enum ClientCommand {
         /// 邮件 UID（非零正整数）。
         uid: u32,
     },
+    /// 提交一封发信任务到幂等 Outbox 队列（强制幂等键防重发）。
+    Send {
+        /// 发信账号 ID。
+        #[arg(long)]
+        account: String,
+        /// 幂等键（重试同一封信时保持一致，防止重复发送）。
+        #[arg(long)]
+        idempotency_key: String,
+        /// 收件人邮箱（可重复传多个 `--to`）。
+        #[arg(long = "to")]
+        to: Vec<String>,
+        /// 抄送邮箱（可重复传多个 `--cc`）。
+        #[arg(long = "cc")]
+        cc: Vec<String>,
+        /// 密送邮箱（可重复传多个 `--bcc`）。
+        #[arg(long = "bcc")]
+        bcc: Vec<String>,
+        /// 邮件主题。
+        #[arg(long)]
+        subject: String,
+        /// 纯文本正文。
+        #[arg(long)]
+        body: Option<String>,
+        /// HTML 正文。
+        #[arg(long)]
+        html: Option<String>,
+        /// 本地附件路径（可重复传多个 `--attach`）。
+        #[arg(long = "attach")]
+        attachments: Vec<PathBuf>,
+        /// 显式指定发后保存目录（缺省自动归档至 `\Sent`）。
+        #[arg(long)]
+        save_to: Option<String>,
+    },
+    /// 基于原邮件构建完整线程回复（自动延续 `In-Reply-To` / `References`）。
+    Reply {
+        /// 账号 ID。
+        #[arg(long)]
+        account: String,
+        /// 原邮件所在目录。
+        #[arg(long, default_value = "INBOX")]
+        folder: String,
+        /// 原邮件 UID。
+        uid: u32,
+        /// 幂等键。
+        #[arg(long)]
+        idempotency_key: String,
+        /// 回复正文。
+        #[arg(long)]
+        body: String,
+        /// 是否全部回复（自动去重并剔除自身地址）。
+        #[arg(long)]
+        all: bool,
+        /// 是否附加 `> ` 引用原文。
+        #[arg(long, default_value_t = true)]
+        quote: bool,
+        /// 显式指定发后保存目录。
+        #[arg(long)]
+        save_to: Option<String>,
+    },
+    /// 逐人独立群发（Mail Merge），按收件人 JSON 文件展开并生成确定性幂等键。
+    BulkSend {
+        /// 发信账号 ID。
+        #[arg(long)]
+        account: String,
+        /// 批次号（用于断点续发防重发）。
+        #[arg(long)]
+        batch_id: String,
+        /// 收件人 JSON 文件路径（格式：`[{"email":{"address":"..."},"vars":{"name":"..."}}]`）。
+        #[arg(long)]
+        recipients: PathBuf,
+        /// 主题模板（支持 `{{var}}` 占位符）。
+        #[arg(long)]
+        subject: String,
+        /// 正文模板（支持 `{{var}}` 占位符）。
+        #[arg(long)]
+        body: String,
+        /// 显式指定发后保存目录。
+        #[arg(long)]
+        save_to: Option<String>,
+    },
 }
 
 /// 执行客户端子命令并将结果输出至 `stdout`。
 ///
 /// 这里只做参数校验、转发请求和渲染输出，不包含任何邮件业务逻辑。
+#[allow(clippy::too_many_lines)]
 pub async fn execute(socket_path: PathBuf, json: bool, cmd: ClientCommand) -> Result<(), CliError> {
     let client = DaemonClient::new(socket_path);
     match cmd {
@@ -195,7 +277,111 @@ pub async fn execute(socket_path: PathBuf, json: bool, cmd: ClientCommand) -> Re
             };
             print_response(&client.request(req).await?, json)
         }
+        ClientCommand::Send {
+            account,
+            idempotency_key,
+            to,
+            cc,
+            bcc,
+            subject,
+            body,
+            html,
+            attachments,
+            save_to,
+        } => {
+            let mut msg = build_outgoing(to, cc, bcc, subject, body, html, attachments, None)?;
+            msg.save_to = save_to.map(FolderPath::new).transpose()?;
+            let req = Request::SendMessage {
+                account: AccountId::new(account)?,
+                idempotency_key: IdempotencyKey::new(idempotency_key)?,
+                message: Box::new(msg),
+            };
+            print_response(&client.request(req).await?, json)
+        }
+        ClientCommand::Reply {
+            account,
+            folder,
+            uid,
+            idempotency_key,
+            body,
+            all,
+            quote,
+            save_to,
+        } => {
+            let acc_id = AccountId::new(account)?;
+            let self_email = lookup_account_email(&client, &acc_id).await?;
+            let orig_resp = client
+                .request(Request::ReadMessage {
+                    account: acc_id.clone(),
+                    folder: FolderPath::new(folder)?,
+                    uid: MessageUid::new(uid)?,
+                })
+                .await?;
+            let Response::Message(original) = orig_resp else {
+                return Err(CliError::Local(MailError::Internal(
+                    "unexpected response for read_message".to_owned(),
+                )));
+            };
+            let mode = if all {
+                ReplyMode::ReplyAll
+            } else {
+                ReplyMode::Reply
+            };
+            let mut msg = build_reply_message(&original, &self_email, mode, &body, None, quote);
+            msg.save_to = save_to.map(FolderPath::new).transpose()?;
+            let req = Request::SendMessage {
+                account: acc_id,
+                idempotency_key: IdempotencyKey::new(idempotency_key)?,
+                message: Box::new(msg),
+            };
+            print_response(&client.request(req).await?, json)
+        }
+        ClientCommand::BulkSend {
+            account,
+            batch_id,
+            recipients,
+            subject,
+            body,
+            save_to,
+        } => {
+            let acc_id = AccountId::new(account)?;
+            let raw =
+                std::fs::read_to_string(&recipients).map_err(|err| MailError::InvalidInput {
+                    field: "recipients",
+                    reason: format!("failed to read `{}`: {err}", recipients.display()),
+                })?;
+            let parsed: Vec<BulkRecipient> =
+                serde_json::from_str(&raw).map_err(mail_protocol::CodecError::from)?;
+            let save_folder = save_to.map(FolderPath::new).transpose()?;
+            let items =
+                expand_mail_merge(&batch_id, &subject, &body, &parsed, save_folder.as_ref())?;
+            for item in items {
+                let req = Request::SendMessage {
+                    account: acc_id.clone(),
+                    idempotency_key: item.idempotency_key,
+                    message: Box::new(item.message),
+                };
+                print_response(&client.request(req).await?, json)?;
+            }
+            Ok(())
+        }
     }
+}
+
+/// 从 Daemon 查询指定账号的主邮箱地址（供 `reply` 剔除自身地址）。
+async fn lookup_account_email(
+    client: &DaemonClient,
+    account: &AccountId,
+) -> Result<EmailAddress, CliError> {
+    let Response::Accounts(list) = client.request(Request::ListAccounts).await? else {
+        return Err(CliError::Local(MailError::Internal(
+            "unexpected response for list_accounts".to_owned(),
+        )));
+    };
+    list.into_iter()
+        .find(|a| &a.id == account)
+        .map(|a| a.email)
+        .ok_or_else(|| CliError::Local(MailError::AccountNotFound(account.clone())))
 }
 
 /// 将 CLI 原始参数校验并组装为强类型 [`OutgoingMessage`]。
@@ -301,7 +487,17 @@ fn print_response(resp: &Response, json: bool) -> Result<(), CliError> {
         Response::MessageMoved { from, to, new_uid } => {
             writeln!(stdout, "moved {from} -> {to} (new_uid={new_uid:?})")?;
         }
-        other => {
+        Response::SendQueued {
+            outbox_id,
+            idempotency_key,
+            status,
+        } => {
+            writeln!(
+                stdout,
+                "queued outbox_id={outbox_id} key={idempotency_key} status={status:?}"
+            )?;
+        }
+        other @ Response::WatchStarted { .. } => {
             let encoded = serde_json::to_string(other).map_err(mail_protocol::CodecError::from)?;
             writeln!(stdout, "{encoded}")?;
         }

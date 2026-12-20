@@ -14,7 +14,7 @@ pub use model::{
     AccountSummary, AttachmentInput, AttachmentMeta, Folder, MessageDetail, MessageFlag,
     MessageSummary, OutboxStatus, OutgoingMessage, ProtocolKind, SpecialUse, SyncCursor,
 };
-pub use traits::{MailBackend, SecretStore};
+pub use traits::{MailBackend, MailSender, SecretStore};
 
 #[cfg(test)]
 mod tests {
