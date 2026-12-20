@@ -190,6 +190,26 @@ pub enum ClientCommand {
         #[arg(long)]
         save_to: Option<String>,
     },
+    /// 使用本地 `FTS5` 索引全文检索已缓存的邮件。
+    Search {
+        /// 目标账号 ID。
+        #[arg(long)]
+        account: String,
+        /// `FTS5` 搜索关键词或表达式。
+        query: String,
+        /// 返回条数上限。
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+    },
+    /// 查看本地 Outbox 发信队列状态。
+    Outbox {
+        /// 仅显示待处理记录（`queued`/`sending`/`sent`/可重试 `failed`）。
+        #[arg(long)]
+        pending_only: bool,
+        /// 返回条数上限。
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+    },
 }
 
 /// 执行客户端子命令并将结果输出至 `stdout`。
@@ -365,6 +385,28 @@ pub async fn execute(socket_path: PathBuf, json: bool, cmd: ClientCommand) -> Re
             }
             Ok(())
         }
+        ClientCommand::Search {
+            account,
+            query,
+            limit,
+        } => {
+            let req = Request::SearchMessages {
+                account: AccountId::new(account)?,
+                query,
+                limit,
+            };
+            print_response(&client.request(req).await?, json)
+        }
+        ClientCommand::Outbox {
+            pending_only,
+            limit,
+        } => {
+            let req = Request::ListOutbox {
+                pending_only,
+                limit,
+            };
+            print_response(&client.request(req).await?, json)
+        }
     }
 }
 
@@ -496,6 +538,20 @@ fn print_response(resp: &Response, json: bool) -> Result<(), CliError> {
                 stdout,
                 "queued outbox_id={outbox_id} key={idempotency_key} status={status:?}"
             )?;
+        }
+        Response::Outbox(items) => {
+            for item in items {
+                writeln!(
+                    stdout,
+                    "#{} [{}] {:?} (attempts={}) key={} subject={}",
+                    item.id,
+                    item.account,
+                    item.status,
+                    item.attempts,
+                    item.idempotency_key,
+                    item.subject
+                )?;
+            }
         }
         other @ Response::WatchStarted { .. } => {
             let encoded = serde_json::to_string(other).map_err(mail_protocol::CodecError::from)?;

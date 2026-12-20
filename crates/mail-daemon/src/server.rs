@@ -10,13 +10,14 @@ use std::time::{Duration, Instant};
 
 use mail_core::{AccountId, MailError, ProtocolKind, SecretStore, SecretValue};
 use mail_gmail::{GmailBackend, GmailConfig};
+use mail_graph::{GraphBackend, GraphConfig};
 use mail_imap::ImapBackend;
 use mail_jmap::{JmapBackend, JmapConfig};
-use mail_oauth::{OAuthClient, OAuthClientConfig};
+use mail_oauth::{FileOAuthTokenProvider, OAuthClient, OAuthClientConfig};
 use mail_protocol::{
     AccountConnectionState, AccountRuntimeStatus, CodecError, DaemonStatus, Event, EventEnvelope,
-    PROTOCOL_VERSION, Request, RequestEnvelope, Response, ResponseEnvelope, RpcError, decode_line,
-    encode_line,
+    OutboxItem, PROTOCOL_VERSION, Request, RequestEnvelope, Response, ResponseEnvelope, RpcError,
+    decode_line, encode_line,
 };
 use mail_smtp::{SmtpAuthMethod, SmtpSender};
 use mail_store::AsyncMailStore;
@@ -172,7 +173,7 @@ pub async fn start(config: DaemonConfig) -> Result<DaemonHandle, MailError> {
     start_inner(config, store, event_bus, shutdown, tracker, actors, senders).await
 }
 
-/// 按账号协议（`imap_smtp` / `gmail_api` / `jmap`）与凭证类型（密码 / `OAuth2`）拉起 Actor 与 Sender。
+/// 按账号协议（`imap_smtp` / `gmail_api` / `jmap` / `microsoft_graph`）拉起 Actor 与 Sender。
 #[allow(clippy::too_many_arguments)]
 async fn start_account_backend(
     acc: &AccountConfig,
@@ -186,28 +187,10 @@ async fn start_account_backend(
 ) -> Result<(), MailError> {
     match acc.protocol {
         ProtocolKind::ImapSmtp => {
-            let imap_cfg = acc
-                .to_imap_config()
-                .ok_or_else(|| MailError::InvalidInput {
-                    field: "accounts.imap",
-                    reason: format!("account `{}` requires [accounts.imap]", acc.id),
-                })?;
-            let (secret, is_oauth) = resolve_account_secret(acc, secret_store).await?;
-            let auth_method = if is_oauth {
-                SmtpAuthMethod::XOAuth2
-            } else {
-                SmtpAuthMethod::Password
-            };
-            if let Some(smtp_cfg) = acc.to_smtp_config(auth_method) {
-                let rate_limit = Duration::from_millis(smtp_cfg.rate_limit_ms);
-                let sender = Arc::new(SmtpSender::new(smtp_cfg, secret.clone()));
-                sender_entries.insert(acc.id.clone(), AccountSenderEntry { sender, rate_limit });
+            let (backend, sender_entry) = build_imap_smtp_account(acc, secret_store)?;
+            if let Some(entry) = sender_entry {
+                sender_entries.insert(acc.id.clone(), entry);
             }
-            let backend = if is_oauth {
-                ImapBackend::new_with_xoauth2(acc.id.clone(), imap_cfg, secret)
-            } else {
-                ImapBackend::new(acc.id.clone(), imap_cfg, secret)
-            };
             let handle = spawn_account_actor(
                 acc.id.clone(),
                 backend,
@@ -221,11 +204,10 @@ async fn start_account_backend(
         }
         ProtocolKind::GmailApi => {
             let backend = build_gmail_backend(acc)?;
-            let sender = Arc::new(backend.clone());
             sender_entries.insert(
                 acc.id.clone(),
                 AccountSenderEntry {
-                    sender,
+                    sender: Arc::new(backend.clone()),
                     rate_limit: Duration::from_millis(500),
                 },
             );
@@ -250,6 +232,13 @@ async fn start_account_backend(
                 server_url: jmap_cfg.server_url.clone(),
                 token,
             })?;
+            sender_entries.insert(
+                acc.id.clone(),
+                AccountSenderEntry {
+                    sender: Arc::new(backend.clone()),
+                    rate_limit: Duration::from_millis(500),
+                },
+            );
             let handle = spawn_account_actor(
                 acc.id.clone(),
                 backend,
@@ -261,14 +250,103 @@ async fn start_account_backend(
             handles.insert(acc.id.clone(), handle);
             Ok(())
         }
-        ProtocolKind::MicrosoftGraph => Err(MailError::InvalidInput {
-            field: "protocol",
+        ProtocolKind::MicrosoftGraph => {
+            let backend = build_graph_backend(acc)?;
+            sender_entries.insert(
+                acc.id.clone(),
+                AccountSenderEntry {
+                    sender: Arc::new(backend.clone()),
+                    rate_limit: Duration::from_millis(500),
+                },
+            );
+            let handle = spawn_account_actor(
+                acc.id.clone(),
+                backend,
+                store.clone(),
+                event_bus.clone(),
+                shutdown.clone(),
+                tracker,
+            );
+            handles.insert(acc.id.clone(), handle);
+            Ok(())
+        }
+    }
+}
+
+/// 构建 `imap_smtp` 后端与可选发信器；`OAuth2` 模式下注入动态 [`FileOAuthTokenProvider`] 自动续期。
+fn build_imap_smtp_account(
+    acc: &AccountConfig,
+    secret_store: &MultiBackendSecretStore,
+) -> Result<(ImapBackend, Option<AccountSenderEntry>), MailError> {
+    let imap_cfg = acc
+        .to_imap_config()
+        .ok_or_else(|| MailError::InvalidInput {
+            field: "accounts.imap",
+            reason: format!("account `{}` requires [accounts.imap]", acc.id),
+        })?;
+    if let SecretSourceConfig::OAuth2 {
+        provider,
+        client_id,
+        client_secret_var,
+        token_file,
+    } = &acc.secret
+    {
+        let oauth = build_oauth_client(provider.clone(), client_id, client_secret_var.as_deref())?;
+        let token_provider = Arc::new(FileOAuthTokenProvider::new(
+            acc.id.clone(),
+            token_file.clone(),
+            oauth,
+        ));
+        let sender_entry = acc.to_smtp_config(SmtpAuthMethod::XOAuth2).map(|smtp_cfg| {
+            let rate_limit = Duration::from_millis(smtp_cfg.rate_limit_ms);
+            let sender = Arc::new(SmtpSender::new_with_xoauth2_provider(
+                smtp_cfg,
+                token_provider.clone(),
+            ));
+            AccountSenderEntry { sender, rate_limit }
+        });
+        let backend =
+            ImapBackend::new_with_xoauth2_provider(acc.id.clone(), imap_cfg, token_provider);
+        return Ok((backend, sender_entry));
+    }
+
+    let secret = secret_store
+        .get_secret(&acc.id)?
+        .ok_or_else(|| MailError::AuthFailed {
+            account: acc.id.clone(),
+            reason: "secret not found".to_owned(),
+        })?;
+    let sender_entry = acc
+        .to_smtp_config(SmtpAuthMethod::Password)
+        .map(|smtp_cfg| {
+            let rate_limit = Duration::from_millis(smtp_cfg.rate_limit_ms);
+            let sender = Arc::new(SmtpSender::new(smtp_cfg, secret.clone()));
+            AccountSenderEntry { sender, rate_limit }
+        });
+    let backend = ImapBackend::new(acc.id.clone(), imap_cfg, secret);
+    Ok((backend, sender_entry))
+}
+
+/// 根据账号 `OAuth2` 配置构建 [`GraphBackend`]。
+fn build_graph_backend(acc: &AccountConfig) -> Result<GraphBackend, MailError> {
+    let SecretSourceConfig::OAuth2 {
+        provider,
+        client_id,
+        client_secret_var,
+        token_file,
+    } = &acc.secret
+    else {
+        return Err(MailError::InvalidInput {
+            field: "accounts.secret",
             reason: format!(
-                "account `{}`: Microsoft Graph REST not implemented yet; use imap_smtp + oauth2 (XOAUTH2)",
+                "microsoft_graph account `{}` requires oauth2 secret",
                 acc.id
             ),
-        }),
-    }
+        });
+    };
+    let oauth = build_oauth_client(provider.clone(), client_id, client_secret_var.as_deref())?;
+    let graph_cfg = GraphConfig::new(acc.id.clone(), acc.email.clone(), token_file.clone());
+    GraphBackend::new(graph_cfg, oauth)
 }
 
 /// 根据账号 `OAuth2` 配置构建 [`GmailBackend`]。
@@ -788,6 +866,23 @@ async fn dispatch_request(req_id: u64, request: Request, state: &ServerState) ->
                     }
                 })
         }
+        Request::SearchMessages {
+            account,
+            query,
+            limit,
+        } => state
+            .store
+            .search_messages(account, query, limit)
+            .await
+            .map(Response::Messages),
+        Request::ListOutbox {
+            pending_only,
+            limit,
+        } => state
+            .store
+            .list_outbox(pending_only, limit)
+            .await
+            .map(|rows| Response::Outbox(rows.into_iter().map(record_to_outbox_item).collect())),
         unimplemented => {
             let method = request_name(&unimplemented);
             Err(MailError::Internal(format!(
@@ -956,5 +1051,22 @@ const fn request_name(req: &Request) -> &'static str {
         Request::SaveDraft { .. } => "save_draft",
         Request::SendMessage { .. } => "send_message",
         Request::MoveMessage { .. } => "move_message",
+        Request::SearchMessages { .. } => "search_messages",
+        Request::ListOutbox { .. } => "list_outbox",
+    }
+}
+
+/// 将存储层的 [`mail_store::OutboxRecord`] 转为 IPC 返回的 [`OutboxItem`]。
+fn record_to_outbox_item(record: mail_store::OutboxRecord) -> OutboxItem {
+    OutboxItem {
+        id: record.id,
+        account: record.account_id,
+        idempotency_key: record.idempotency_key,
+        status: record.status,
+        subject: record.message.subject,
+        to: record.message.to,
+        attempts: record.attempts,
+        created_at: record.created_at,
+        updated_at: record.updated_at,
     }
 }

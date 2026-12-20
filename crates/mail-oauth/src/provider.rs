@@ -16,6 +16,8 @@ pub const MICROSOFT_AUTH_URL: &str =
 pub const MICROSOFT_TOKEN_URL: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/token";
 /// Microsoft IMAP/SMTP `XOAUTH2` 离线刷新 Scope。
 pub const MICROSOFT_MAIL_SCOPE: &str = "offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send";
+/// Microsoft Graph REST API 离线刷新 Scope。
+pub const MICROSOFT_GRAPH_SCOPE: &str = "offline_access https://graph.microsoft.com/Mail.ReadWrite https://graph.microsoft.com/Mail.Send";
 
 /// 支持的 `OAuth2` 提供商。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +27,8 @@ pub enum OAuthProvider {
     Google,
     /// Microsoft（Outlook / Hotmail / Microsoft 365）。
     Microsoft,
+    /// Microsoft Graph REST API（`Mail.ReadWrite` + `Mail.Send`）。
+    MicrosoftGraph,
     /// 自定义 `OAuth2` 服务商。
     Custom {
         /// 授权端点 URL。
@@ -64,6 +68,12 @@ impl OAuthProvider {
                 auth_url: MICROSOFT_AUTH_URL,
                 token_url: MICROSOFT_TOKEN_URL,
                 scope: MICROSOFT_MAIL_SCOPE,
+                require_offline_prompt: false,
+            },
+            Self::MicrosoftGraph => ProviderEndpoints {
+                auth_url: MICROSOFT_AUTH_URL,
+                token_url: MICROSOFT_TOKEN_URL,
+                scope: MICROSOFT_GRAPH_SCOPE,
                 require_offline_prompt: false,
             },
             Self::Custom {

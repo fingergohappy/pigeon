@@ -8,6 +8,7 @@ members = [
     "crates/mail-smtp",
     "crates/mail-oauth",
     "crates/mail-gmail",
+    "crates/mail-graph",
     "crates/mail-jmap",
     "crates/mail-daemon",
     "crates/mail-cli",
@@ -50,6 +51,7 @@ mail-imap = { path = "crates/mail-imap" }
 mail-smtp = { path = "crates/mail-smtp" }
 mail-oauth = { path = "crates/mail-oauth" }
 mail-gmail = { path = "crates/mail-gmail" }
+mail-graph = { path = "crates/mail-graph" }
 mail-jmap = { path = "crates/mail-jmap" }
 mail-daemon = { path = "crates/mail-daemon" }
 mail-cli = { path = "crates/mail-cli" }

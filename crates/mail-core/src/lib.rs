@@ -15,7 +15,7 @@ pub use model::{
     MessageFlag, MessageSummary, OutboxStatus, OutgoingMessage, ProtocolKind, SpecialUse,
     SyncCursor, SyncReport,
 };
-pub use traits::{MailBackend, MailSender, SecretStore};
+pub use traits::{AccessTokenProvider, MailBackend, MailSender, SecretStore};
 
 #[cfg(test)]
 mod tests {

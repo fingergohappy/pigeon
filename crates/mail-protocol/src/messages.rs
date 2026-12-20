@@ -1,10 +1,36 @@
 //! CLI ↔ Daemon 编译期共享的强类型请求与响应消息。
 
 use mail_core::{
-    AccountId, AccountSummary, Folder, FolderPath, IdempotencyKey, MessageDetail, MessageSummary,
-    MessageUid, OutboxId, OutboxStatus, OutgoingMessage,
+    AccountId, AccountSummary, EmailAddress, Folder, FolderPath, IdempotencyKey, MessageDetail,
+    MessageSummary, MessageUid, OutboxId, OutboxStatus, OutgoingMessage,
 };
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+
+/// 经由 IPC 返回的单条 Outbox 发信记录摘要。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxItem {
+    /// Outbox 主键。
+    pub id: OutboxId,
+    /// 发信账号标识。
+    pub account: AccountId,
+    /// 幂等键。
+    pub idempotency_key: IdempotencyKey,
+    /// 当前状态。
+    pub status: OutboxStatus,
+    /// 邮件主题。
+    pub subject: String,
+    /// 主收件人列表。
+    pub to: Vec<EmailAddress>,
+    /// 已尝试次数。
+    pub attempts: u32,
+    /// 创建时间（RFC 3339）。
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// 最后更新时间（RFC 3339）。
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
+}
 
 /// 账号运行时连接状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -117,6 +143,22 @@ pub enum Request {
         /// 目标目录。
         to: FolderPath,
     },
+    /// 使用本地 `FTS5` 索引全文检索指定账号的邮件。
+    SearchMessages {
+        /// 目标账号。
+        account: AccountId,
+        /// `FTS5` 查询表达式。
+        query: String,
+        /// 返回条数上限。
+        limit: u32,
+    },
+    /// 查询本地 Outbox 发信队列状态。
+    ListOutbox {
+        /// 为 `true` 时仅返回待处理记录（`queued`/`sending`/`sent`/可重试 `failed`）。
+        pending_only: bool,
+        /// 返回条数上限。
+        limit: u32,
+    },
 }
 
 /// Daemon 返回的强类型业务响应。
@@ -172,4 +214,6 @@ pub enum Response {
         /// 远端返回的新 UID（若协议支持 `UIDPLUS` / `MOVE`）。
         new_uid: Option<MessageUid>,
     },
+    /// Outbox 发信队列列表。
+    Outbox(Vec<OutboxItem>),
 }

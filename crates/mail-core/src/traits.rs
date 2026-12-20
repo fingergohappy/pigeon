@@ -1,6 +1,7 @@
 //! 协议后端与凭证存储核心抽象。
 
 use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
 
 use crate::error::MailError;
@@ -106,4 +107,14 @@ pub trait SecretStore: Send + Sync {
 
     /// 删除指定账号的凭证。
     fn delete_secret(&self, account: &AccountId) -> Result<(), MailError>;
+}
+
+/// 动态 `OAuth2` `access_token` 提供者（对象安全，可跨 IMAP/SMTP 重连与发信复用）。
+///
+/// 实现者在每次调用时按需检查过期并静默续期，彻底解决长跑 Daemon 1 小时后 `XOAUTH2` 过期失效的问题。
+pub trait AccessTokenProvider: Send + Sync {
+    /// 获取当前有效的 `access_token`（必要时触发 `refresh_token` 续期）。
+    fn get_access_token(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<SecretValue, MailError>> + Send + '_>>;
 }

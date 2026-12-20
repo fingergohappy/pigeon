@@ -51,9 +51,9 @@ pub fn find_drafts_folder(folders: &[Folder]) -> Option<FolderPath> {
         .iter()
         .find(|f| {
             f.selectable
-                && FALLBACK_NAMES
-                    .iter()
-                    .any(|name| f.path.as_str().eq_ignore_ascii_case(name))
+                && FALLBACK_NAMES.iter().any(|name| {
+                    f.path.as_str().eq_ignore_ascii_case(name) || f.name.eq_ignore_ascii_case(name)
+                })
         })
         .map(|f| f.path.clone())
 }
@@ -81,9 +81,9 @@ pub fn find_sent_folder(folders: &[Folder]) -> Option<FolderPath> {
         .iter()
         .find(|f| {
             f.selectable
-                && FALLBACK_NAMES
-                    .iter()
-                    .any(|name| f.path.as_str().eq_ignore_ascii_case(name))
+                && FALLBACK_NAMES.iter().any(|name| {
+                    f.path.as_str().eq_ignore_ascii_case(name) || f.name.eq_ignore_ascii_case(name)
+                })
         })
         .map(|f| f.path.clone())
 }

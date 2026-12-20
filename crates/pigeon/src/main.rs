@@ -69,7 +69,7 @@ enum TopCommand {
 enum AuthCommand {
     /// 执行 PKCE (`S256`) 授权流程并把 Token 以 `0600` 权限落盘。
     Authorize {
-        /// 目标服务商（`google` 或 `microsoft`）。
+        /// 目标服务商（`google`、`microsoft` 或 `microsoft-graph`）。
         #[arg(long, value_enum)]
         provider: AuthProviderArg,
         /// 账号 ID（仅用于错误归属）。
@@ -97,6 +97,8 @@ enum AuthCommand {
 enum AuthProviderArg {
     Google,
     Microsoft,
+    #[value(name = "microsoft-graph")]
+    MicrosoftGraph,
 }
 
 /// 初始化 Daemon 结构化日志订阅器（严格写 `stderr`，保证 `stdout` 纯净）。
@@ -185,6 +187,7 @@ async fn handle_auth(action: AuthCommand) -> Result<(), MailError> {
     let oauth_provider = match provider {
         AuthProviderArg::Google => OAuthProvider::Google,
         AuthProviderArg::Microsoft => OAuthProvider::Microsoft,
+        AuthProviderArg::MicrosoftGraph => OAuthProvider::MicrosoftGraph,
     };
     let oauth = OAuthClient::new(OAuthClientConfig {
         provider: oauth_provider,

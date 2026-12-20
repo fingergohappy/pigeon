@@ -1148,4 +1148,159 @@ var = "PIGEON_TEST_UNUSED_VAR"
         tracker.close();
         tracker.wait().await;
     }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn ipc_search_messages_and_list_outbox_roundtrip() {
+        let sock = temp_socket_path("search-outbox");
+        let handle = start(DaemonConfig::in_memory(sock.clone())).await.unwrap();
+        let store = handle.store().clone();
+
+        let acc = mail_core::AccountSummary {
+            id: AccountId::new("work").unwrap(),
+            display_name: "Work".to_owned(),
+            email: mail_core::EmailAddress::address_only("alice@example.com").unwrap(),
+            protocol: mail_core::ProtocolKind::ImapSmtp,
+        };
+        store.upsert_account(acc.clone()).await.unwrap();
+        let inbox = mail_core::Folder {
+            path: FolderPath::new("INBOX").unwrap(),
+            name: "INBOX".to_owned(),
+            special_use: Some(mail_core::SpecialUse::Inbox),
+            delimiter: Some('/'),
+            selectable: true,
+            unread_count: Some(1),
+            total_count: Some(1),
+        };
+        store
+            .upsert_folder(acc.id.clone(), inbox.clone())
+            .await
+            .unwrap();
+        let msg = mail_core::MessageDetail {
+            summary: mail_core::MessageSummary {
+                folder: inbox.path.clone(),
+                uid: MessageUid::new(7).unwrap(),
+                message_id: None,
+                subject: "Quarterly Rust Architecture Review".to_owned(),
+                from: vec![mail_core::EmailAddress::address_only("lead@example.com").unwrap()],
+                to: vec![acc.email.clone()],
+                date: None,
+                flags: vec![],
+                has_attachments: false,
+                size_bytes: 200,
+                preview: Some("Tokio actor pattern notes".to_owned()),
+            },
+            cc: vec![],
+            in_reply_to: None,
+            references: vec![],
+            text_body: Some("Review notes about FTS5 indexing".to_owned()),
+            html_body: None,
+            attachments: vec![],
+        };
+        store.upsert_message(acc.id.clone(), msg).await.unwrap();
+
+        let out_msg = OutgoingMessage {
+            from: None,
+            to: vec![mail_core::EmailAddress::address_only("bob@example.com").unwrap()],
+            cc: vec![],
+            bcc: vec![],
+            subject: "Pending Outbox Test".to_owned(),
+            text_body: Some("hello".to_owned()),
+            html_body: None,
+            in_reply_to: None,
+            references: vec![],
+            attachments: vec![],
+            save_to: None,
+        };
+        let queued = store
+            .enqueue_outbox(
+                acc.id.clone(),
+                mail_core::IdempotencyKey::new("k-pending").unwrap(),
+                out_msg.clone(),
+            )
+            .await
+            .unwrap();
+        let done_rec = store
+            .enqueue_outbox(
+                acc.id.clone(),
+                mail_core::IdempotencyKey::new("k-done").unwrap(),
+                out_msg,
+            )
+            .await
+            .unwrap();
+        let _ = store
+            .transition_outbox_status(done_rec.id, mail_core::OutboxStatus::Sending)
+            .await
+            .unwrap();
+        let _ = store
+            .transition_outbox_status(done_rec.id, mail_core::OutboxStatus::Sent)
+            .await
+            .unwrap();
+        let _ = store
+            .transition_outbox_status(done_rec.id, mail_core::OutboxStatus::ArchivedInSent)
+            .await
+            .unwrap();
+
+        let search_resp = send_request(
+            &sock,
+            1,
+            Request::SearchMessages {
+                account: acc.id.clone(),
+                query: "FTS5".to_owned(),
+                limit: 10,
+            },
+        )
+        .await;
+        match search_resp.result {
+            ResponseResult::Ok {
+                data: Response::Messages(list),
+            } => {
+                assert_eq!(list.len(), 1);
+                assert_eq!(list[0].subject, "Quarterly Rust Architecture Review");
+            }
+            other => panic!("unexpected search response: {other:?}"),
+        }
+
+        let all_resp = send_request(
+            &sock,
+            2,
+            Request::ListOutbox {
+                pending_only: false,
+                limit: 10,
+            },
+        )
+        .await;
+        match all_resp.result {
+            ResponseResult::Ok {
+                data: Response::Outbox(items),
+            } => {
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[0].id, done_rec.id);
+                assert_eq!(items[1].id, queued.id);
+            }
+            other => panic!("unexpected list_outbox all response: {other:?}"),
+        }
+
+        let pending_resp = send_request(
+            &sock,
+            3,
+            Request::ListOutbox {
+                pending_only: true,
+                limit: 10,
+            },
+        )
+        .await;
+        match pending_resp.result {
+            ResponseResult::Ok {
+                data: Response::Outbox(items),
+            } => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].id, queued.id);
+            }
+            other => panic!("unexpected list_outbox pending response: {other:?}"),
+        }
+
+        handle.shutdown();
+        handle.wait().await.unwrap();
+    }
 }

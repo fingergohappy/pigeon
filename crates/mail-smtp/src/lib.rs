@@ -5,7 +5,7 @@ pub mod config;
 pub mod merge;
 pub mod reply;
 
-pub use client::{SmtpSender, build_lettre_message};
+pub use client::{SmtpAuth, SmtpSender, build_lettre_message};
 pub use config::{SmtpAuthMethod, SmtpConfig, SmtpCredential, SmtpSecurity};
 pub use merge::{BulkRecipient, ExpandedBulkItem, expand_mail_merge, render_template};
 pub use reply::{ReplyMode, build_reply_message};
@@ -122,5 +122,42 @@ mod tests {
         assert!(raw.contains("In-Reply-To: <parent@example.com>"));
         assert!(raw.contains("References: <root@example.com>"));
         assert!(raw.contains("demo.txt"));
+    }
+
+    #[tokio::test]
+    async fn smtp_sender_queries_dynamic_token_provider_on_each_call() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use mail_core::{AccessTokenProvider, MailError, SecretValue};
+
+        struct CountingProvider(AtomicUsize);
+
+        impl AccessTokenProvider for CountingProvider {
+            fn get_access_token(
+                &self,
+            ) -> Pin<Box<dyn Future<Output = Result<SecretValue, MailError>> + Send + '_>>
+            {
+                let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+                Box::pin(async move { Ok(SecretValue::new(format!("tok-{n}"))) })
+            }
+        }
+
+        let provider = Arc::new(CountingProvider(AtomicUsize::new(0)));
+        let cfg = SmtpConfig {
+            host: "smtp.example.com".to_owned(),
+            port: 465,
+            username: "alice@example.com".to_owned(),
+            email: EmailAddress::address_only("alice@example.com").unwrap(),
+            security: SmtpSecurity::ImplicitTls,
+            auth_method: SmtpAuthMethod::XOAuth2,
+            rate_limit_ms: 0,
+            connect_timeout_secs: 5,
+        };
+        let sender = SmtpSender::new_with_xoauth2_provider(cfg, provider);
+        assert_eq!(sender.resolve_token().await.unwrap().expose(), "tok-1");
+        assert_eq!(sender.resolve_token().await.unwrap().expose(), "tok-2");
     }
 }

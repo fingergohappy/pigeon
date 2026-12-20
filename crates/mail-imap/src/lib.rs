@@ -5,12 +5,14 @@ pub mod config;
 pub mod draft;
 pub mod parser;
 pub mod special_use;
+pub mod utf7;
 
 pub use client::{ImapAuth, ImapBackend};
 pub use config::{ImapConfig, ImapSecurity};
 pub use draft::build_raw_draft;
 pub use parser::{map_imap_flag, parse_raw_message};
 pub use special_use::{detect_special_use, find_drafts_folder, find_sent_folder};
+pub use utf7::decode_modified_utf7;
 
 #[cfg(test)]
 mod tests {
@@ -62,19 +64,34 @@ mod tests {
             Some(FolderPath::new("[Gmail]/Drafts").unwrap())
         );
 
-        // 无 RFC 6154 属性时应能通过名称回退找到草稿箱。
-        let fallback_only = vec![Folder {
-            path: FolderPath::new("草稿箱").unwrap(),
-            name: "草稿箱".to_owned(),
-            special_use: None,
-            delimiter: Some('/'),
-            selectable: true,
-            unread_count: None,
-            total_count: None,
-        }];
+        // 无 RFC 6154 属性时应能通过名称（含 Modified UTF-7 解码后的显示名）回退找到草稿箱与已发送箱。
+        let fallback_only = vec![
+            Folder {
+                path: FolderPath::new("&g0l6P3ux-").unwrap(),
+                name: decode_modified_utf7("&g0l6P3ux-"),
+                special_use: None,
+                delimiter: Some('/'),
+                selectable: true,
+                unread_count: None,
+                total_count: None,
+            },
+            Folder {
+                path: FolderPath::new("&XfJT0ZAB-").unwrap(),
+                name: decode_modified_utf7("&XfJT0ZAB-"),
+                special_use: None,
+                delimiter: Some('/'),
+                selectable: true,
+                unread_count: None,
+                total_count: None,
+            },
+        ];
         assert_eq!(
             find_drafts_folder(&fallback_only),
-            Some(FolderPath::new("草稿箱").unwrap())
+            Some(FolderPath::new("&g0l6P3ux-").unwrap())
+        );
+        assert_eq!(
+            find_sent_folder(&fallback_only),
+            Some(FolderPath::new("&XfJT0ZAB-").unwrap())
         );
     }
 

@@ -1060,6 +1060,7 @@ version = "0.1.0"
 dependencies = [
  "mail-core",
  "mail-gmail",
+ "mail-graph",
  "mail-imap",
  "mail-jmap",
  "mail-oauth",
@@ -1086,6 +1087,24 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2",
+ "time",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "mail-graph"
+version = "0.1.0"
+dependencies = [
+ "mail-core",
+ "mail-imap",
+ "mail-oauth",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
  "time",
  "tokio",
  "tracing",
@@ -1114,10 +1133,13 @@ name = "mail-jmap"
 version = "0.1.0"
 dependencies = [
  "mail-core",
+ "mail-imap",
  "reqwest",
  "rustls",
  "serde",
  "serde_json",
+ "sha2",
+ "time",
  "tokio",
 ]
 

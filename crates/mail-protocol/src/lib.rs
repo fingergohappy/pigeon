@@ -11,7 +11,9 @@ pub mod messages;
 pub use codec::{CodecError, decode_line, encode_line};
 pub use envelope::{RequestEnvelope, ResponseEnvelope, ResponseResult, RpcError};
 pub use event::{Event, EventEnvelope};
-pub use messages::{AccountConnectionState, AccountRuntimeStatus, DaemonStatus, Request, Response};
+pub use messages::{
+    AccountConnectionState, AccountRuntimeStatus, DaemonStatus, OutboxItem, Request, Response,
+};
 
 /// 当前 IPC 协议主版本号。
 pub const PROTOCOL_VERSION: u32 = 1;

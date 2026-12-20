@@ -206,6 +206,16 @@ impl AsyncMailStore {
         self.call(move |store| store.list_pending_outbox(limit))
             .await
     }
+
+    /// 列出 Outbox 发信记录（可选仅返回待处理记录）。
+    pub async fn list_outbox(
+        &self,
+        pending_only: bool,
+        limit: u32,
+    ) -> Result<Vec<OutboxRecord>, MailError> {
+        self.call(move |store| store.list_outbox(pending_only, limit))
+            .await
+    }
 }
 
 /// 启动专用 OS 线程 `pigeon-sqlite` 并在内部循环消费闭包任务。

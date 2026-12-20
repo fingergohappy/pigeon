@@ -1,8 +1,10 @@
 //! 异步 `OAuth2` 客户端：授权 URL 构造、授权码换 Token、静默刷新与自动落盘。
 
-use std::path::Path;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 
-use mail_core::{AccountId, MailError, SecretValue};
+use mail_core::{AccessTokenProvider, AccountId, MailError, SecretValue};
 use serde::Deserialize;
 use time::{Duration, OffsetDateTime};
 use url::Url;
@@ -183,5 +185,39 @@ impl OAuthClient {
                 .or(fallback_refresh),
             expires_at,
         })
+    }
+}
+
+/// 基于本地 `0600` Token 文件的动态 `OAuth2` 令牌提供者。
+///
+/// 实现 [`AccessTokenProvider`]，可注入 `ImapBackend` 与 `SmtpSender`，
+/// 在每次重连或发信前自动检查过期并执行静默续期。
+#[derive(Debug, Clone)]
+pub struct FileOAuthTokenProvider {
+    account: AccountId,
+    token_file: PathBuf,
+    client: OAuthClient,
+}
+
+impl FileOAuthTokenProvider {
+    /// 创建基于受限 Token 文件的动态令牌提供者。
+    #[must_use]
+    pub fn new(account: AccountId, token_file: PathBuf, client: OAuthClient) -> Self {
+        Self {
+            account,
+            token_file,
+            client,
+        }
+    }
+}
+
+impl AccessTokenProvider for FileOAuthTokenProvider {
+    fn get_access_token(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<SecretValue, MailError>> + Send + '_>> {
+        Box::pin(
+            self.client
+                .get_valid_access_token(&self.account, &self.token_file),
+        )
     }
 }

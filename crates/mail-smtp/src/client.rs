@@ -1,7 +1,10 @@
 //! 基于 `lettre`（纯 `rustls` + `ring`）的异步 SMTP 发送器实现。
 
 use std::fs;
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use lettre::message::{
@@ -11,24 +14,70 @@ use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::transport::smtp::client::Tls;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use mail_core::{
-    AttachmentInput, EmailAddress, MailError, MailSender, OutgoingMessage, SecretValue,
+    AccessTokenProvider, AttachmentInput, EmailAddress, MailError, MailSender, OutgoingMessage,
+    SecretValue,
 };
 use tracing::info;
 
 use crate::config::{SmtpAuthMethod, SmtpConfig};
 
+/// 静态 token 包装器，用于兼容 [`SmtpSender::new`] 的 `XOAUTH2` 调用。
+struct StaticTokenProvider(SecretValue);
+
+impl AccessTokenProvider for StaticTokenProvider {
+    fn get_access_token(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<SecretValue, MailError>> + Send + '_>> {
+        let token = self.0.clone();
+        Box::pin(async move { Ok(token) })
+    }
+}
+
+/// SMTP 内部认证模式（静态密码 / App Password 或动态 `OAuth2` 令牌提供者）。
+#[derive(Clone)]
+pub enum SmtpAuth {
+    /// 传统密码 / App Password。
+    Password(SecretValue),
+    /// 动态 `XOAUTH2` `access_token` 提供者（每次发信前按需刷新）。
+    XOAuth2(Arc<dyn AccessTokenProvider>),
+}
+
 /// 实现 [`MailSender`] 的纯原生异步 SMTP 发信客户端。
 #[derive(Clone)]
 pub struct SmtpSender {
     config: SmtpConfig,
-    secret: SecretValue,
+    auth: SmtpAuth,
 }
 
 impl SmtpSender {
-    /// 创建 SMTP 发送器（支持密码 / App Password 与 `XOAUTH2`）。
+    /// 创建 SMTP 发送器（支持密码 / App Password 与静态 `XOAUTH2`）。
     #[must_use]
     pub fn new(config: SmtpConfig, secret: SecretValue) -> Self {
-        Self { config, secret }
+        let auth = match config.auth_method {
+            SmtpAuthMethod::Password => SmtpAuth::Password(secret),
+            SmtpAuthMethod::XOAuth2 => SmtpAuth::XOAuth2(Arc::new(StaticTokenProvider(secret))),
+        };
+        Self { config, auth }
+    }
+
+    /// 使用动态 [`AccessTokenProvider`]（`XOAUTH2`）创建 SMTP 发送器。
+    #[must_use]
+    pub fn new_with_xoauth2_provider(
+        config: SmtpConfig,
+        provider: Arc<dyn AccessTokenProvider>,
+    ) -> Self {
+        Self {
+            config,
+            auth: SmtpAuth::XOAuth2(provider),
+        }
+    }
+
+    /// 获取当前发信所需的凭证字符串（`OAuth2` 模式下动态刷新）。
+    pub async fn resolve_token(&self) -> Result<SecretValue, MailError> {
+        match &self.auth {
+            SmtpAuth::Password(secret) => Ok(secret.clone()),
+            SmtpAuth::XOAuth2(provider) => provider.get_access_token().await,
+        }
     }
 
     /// 按当前配置构造带指定凭证的底层 `AsyncSmtpTransport`。
@@ -77,7 +126,8 @@ impl MailSender for SmtpSender {
     async fn send(&self, message: &OutgoingMessage) -> Result<Vec<u8>, MailError> {
         let email = build_lettre_message(&self.config.email, message)?;
         let raw_bytes = email.formatted();
-        let transport = self.build_transport(self.secret.expose())?;
+        let token = self.resolve_token().await?;
+        let transport = self.build_transport(token.expose())?;
 
         transport
             .send(email)

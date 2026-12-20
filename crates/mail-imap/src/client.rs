@@ -11,9 +11,9 @@ use async_imap::extensions::idle::IdleResponse;
 use async_imap::types::Fetch;
 use futures_util::TryStreamExt;
 use mail_core::{
-    AccountId, Folder, FolderPath, IdleWakeup, MailBackend, MailError, MessageDetail,
-    MessageSummary, MessageUid, ModSeq, OutgoingMessage, SecretValue, SyncCursor, SyncReport,
-    UidValidity,
+    AccessTokenProvider, AccountId, Folder, FolderPath, IdleWakeup, MailBackend, MailError,
+    MessageDetail, MessageSummary, MessageUid, ModSeq, OutgoingMessage, SecretValue, SyncCursor,
+    SyncReport, UidValidity,
 };
 use rustls::ClientConfig;
 use rustls::RootCertStore;
@@ -27,6 +27,7 @@ use crate::config::{ImapConfig, ImapSecurity};
 use crate::draft::build_raw_draft;
 use crate::parser::{map_imap_flag, parse_raw_message};
 use crate::special_use::{detect_special_use, find_drafts_folder, find_sent_folder};
+use crate::utf7::decode_modified_utf7;
 
 /// 内部传输层会话枚举：按配置选择隐式 TLS 或明文 TCP。
 enum ImapSession {
@@ -34,13 +35,27 @@ enum ImapSession {
     Plain(Box<Session<TcpStream>>),
 }
 
-/// IMAP 认证方式（静态密码 / App Password 或 Google/Microsoft `OAuth2` `XOAUTH2`）。
+/// 静态 token 包装器，用于兼容 [`ImapBackend::new_with_xoauth2`] 调用。
+struct StaticTokenProvider(SecretValue);
+
+impl AccessTokenProvider for StaticTokenProvider {
+    fn get_access_token(
+        &self,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<SecretValue, MailError>> + Send + '_>,
+    > {
+        let token = self.0.clone();
+        Box::pin(async move { Ok(token) })
+    }
+}
+
+/// IMAP 认证方式（静态密码 / App Password 或动态 `OAuth2` `XOAUTH2` 提供者）。
 #[derive(Clone)]
 pub enum ImapAuth {
     /// 传统 `LOGIN` 密码 / App Password。
     Password(SecretValue),
-    /// `AUTHENTICATE XOAUTH2`（传入 `OAuth2` `access_token`）。
-    XOAuth2(SecretValue),
+    /// `AUTHENTICATE XOAUTH2`（每次建连/重连动态向提供者获取有效 `access_token`）。
+    XOAuth2(Arc<dyn AccessTokenProvider>),
 }
 
 /// 实现 `async_imap::Authenticator` 的 `XOAUTH2` SASL 认证器。
@@ -76,17 +91,33 @@ impl ImapBackend {
         }
     }
 
-    /// 使用 `OAuth2` `access_token`（`AUTHENTICATE XOAUTH2`）创建 IMAP 后端实例。
+    /// 使用静态 `OAuth2` `access_token`（`AUTHENTICATE XOAUTH2`）创建 IMAP 后端实例。
     #[must_use]
     pub fn new_with_xoauth2(
         account_id: AccountId,
         config: ImapConfig,
         access_token: SecretValue,
     ) -> Self {
+        Self::new_with_xoauth2_provider(
+            account_id,
+            config,
+            Arc::new(StaticTokenProvider(access_token)),
+        )
+    }
+
+    /// 使用动态 [`AccessTokenProvider`]（`AUTHENTICATE XOAUTH2`）创建 IMAP 后端实例。
+    ///
+    /// 每次建连或重连都会重新调用 `provider.get_access_token()`，防止长跑 Daemon 令牌过期。
+    #[must_use]
+    pub fn new_with_xoauth2_provider(
+        account_id: AccountId,
+        config: ImapConfig,
+        provider: Arc<dyn AccessTokenProvider>,
+    ) -> Self {
         Self {
             account_id,
             config,
-            auth: ImapAuth::XOAuth2(access_token),
+            auth: ImapAuth::XOAuth2(provider),
             session: None,
         }
     }
@@ -409,7 +440,8 @@ where
                     reason: err.to_string(),
                 })
         }
-        ImapAuth::XOAuth2(token) => {
+        ImapAuth::XOAuth2(provider) => {
+            let token = provider.get_access_token().await?;
             let authenticator = XOAuth2Authenticator {
                 payload: format!("user={username}\x01auth=Bearer {}\x01\x01", token.expose()),
             };
@@ -461,10 +493,11 @@ where
             .any(|a| matches!(a, async_imap::types::NameAttribute::NoSelect));
         let special_use = detect_special_use(attrs, raw_name);
         let delimiter = entry.delimiter().and_then(|d| d.chars().next());
-        let display_name = delimiter
+        let raw_leaf = delimiter
             .and_then(|sep| raw_name.rsplit(sep).next())
-            .unwrap_or(raw_name)
-            .to_owned();
+            .unwrap_or(raw_name);
+        // `path` 保留原始 IMAP wire 名称用于 SELECT/APPEND/MOVE，`name` 解码 Modified UTF-7 便于展示与匹配。
+        let display_name = decode_modified_utf7(raw_leaf);
 
         folders.push(Folder {
             path,

@@ -5,11 +5,12 @@ pub mod pkce;
 pub mod provider;
 pub mod token;
 
-pub use client::{OAuthClient, OAuthClientConfig};
+pub use client::{FileOAuthTokenProvider, OAuthClient, OAuthClientConfig};
 pub use pkce::PkceChallenge;
 pub use provider::{
-    GOOGLE_AUTH_URL, GOOGLE_MAIL_SCOPE, GOOGLE_TOKEN_URL, MICROSOFT_AUTH_URL, MICROSOFT_MAIL_SCOPE,
-    MICROSOFT_TOKEN_URL, OAuthProvider, ProviderEndpoints,
+    GOOGLE_AUTH_URL, GOOGLE_MAIL_SCOPE, GOOGLE_TOKEN_URL, MICROSOFT_AUTH_URL,
+    MICROSOFT_GRAPH_SCOPE, MICROSOFT_MAIL_SCOPE, MICROSOFT_TOKEN_URL, OAuthProvider,
+    ProviderEndpoints,
 };
 pub use token::{OAuthTokenSet, build_xoauth2_payload};
 

@@ -600,6 +600,31 @@ impl MailStore {
             .map_err(|err| storage_err("query list_pending_outbox", err))?;
         collect_decoded_rows(rows, "list_pending_outbox")
     }
+
+    /// 列出 Outbox 发信记录（`pending_only` 为 `true` 时仅返回待处理记录，否则按倒序返回最近记录）。
+    pub fn list_outbox(
+        &self,
+        pending_only: bool,
+        limit: u32,
+    ) -> Result<Vec<OutboxRecord>, MailError> {
+        if pending_only {
+            return self.list_pending_outbox(limit);
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, account_id, idempotency_key, payload_json, state, fail_reason,
+                        retryable, attempts, created_at, updated_at
+                 FROM outbox
+                 ORDER BY id DESC
+                 LIMIT ?1",
+            )
+            .map_err(|err| storage_err("prepare list_outbox", err))?;
+        let rows = stmt
+            .query_map(params![i64::from(limit)], row_to_outbox)
+            .map_err(|err| storage_err("query list_outbox", err))?;
+        collect_decoded_rows(rows, "list_outbox")
+    }
 }
 
 /// 统一配置 SQLite 连接级 PRAGMA 参数。

@@ -1,0 +1,18 @@
+# Microsoft 365 / Outlook.com 原生 Microsoft Graph REST API 配置（纯 HTTPS 443）
+# 1. 在 Azure Entra ID 注册公共客户端应用，开启 Allow public client flows，添加回调 http://127.0.0.1:8765/callback
+# 2. 先执行一次授权：
+#    pigeon auth authorize --provider microsoft-graph --client-id "<AZURE_CLIENT_ID>" \
+#      --token-file "$HOME/.config/pigeon/outlook.token.json" --listen 127.0.0.1:8765
+# 3. 后台常驻 Daemon 会自动静默刷新 access_token。
+
+[[accounts]]
+id = "outlook"
+display_name = "Outlook (Graph API)"
+email = { name = "Alice", address = "alice@outlook.com" }
+protocol = "microsoft_graph"
+
+[accounts.secret]
+kind = "oauth2"
+provider = { type = "microsoft_graph" }
+client_id = "<AZURE_CLIENT_ID>"
+token_file = "/home/finger/.config/pigeon/outlook.token.json"
