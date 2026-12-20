@@ -46,11 +46,13 @@ export function sanitizeEmailHtml(
           img.removeAttribute('srcset');
         }
         if (!img.getAttribute('alt')) {
-          img.setAttribute('alt', '外链图片已拦截');
+          img.setAttribute('alt', '图片已拦截');
         }
+        img.removeAttribute('width');
+        img.removeAttribute('height');
         img.setAttribute(
           'style',
-          'display:inline-block;padding:4px 8px;border:1px dashed #cbd5e1;border-radius:6px;background:#f8fafc;color:#64748b;font-size:12px;max-width:100%;',
+          'display:inline-block;padding:2px 8px;border:1px dashed #cbd5e1;border-radius:6px;background:#f8fafc;color:#64748b;font-size:11px;line-height:1.4;white-space:nowrap;',
         );
         blockedImageCount += 1;
       }

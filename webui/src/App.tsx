@@ -312,6 +312,7 @@ export default function App() {
         : [];
     if (targets.length === 0) return;
     setLoadingList(true);
+    setMessages([]);
     try {
       const settled = await Promise.allSettled(
         targets.map(async (accId) => {
@@ -689,6 +690,7 @@ export default function App() {
               type="button"
               onClick={() => {
                 setView('drafts');
+                setMessages([]);
                 setSelectedDetail(null);
                 setActiveQuery('');
                 setSearchInput('');
