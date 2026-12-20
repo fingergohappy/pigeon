@@ -10,7 +10,7 @@ pub mod utf7;
 pub use client::{ImapAuth, ImapBackend};
 pub use config::{ImapConfig, ImapSecurity};
 pub use draft::build_raw_draft;
-pub use parser::{map_imap_flag, parse_raw_message};
+pub use parser::{map_imap_flag, parse_header_summary, parse_raw_message};
 pub use special_use::{detect_special_use, find_drafts_folder, find_sent_folder};
 pub use utf7::decode_modified_utf7;
 
@@ -172,5 +172,31 @@ mod tests {
         );
         assert_eq!(detail.summary.preview.as_deref(), Some("Simple reply body"));
         assert!(!detail.summary.has_attachments);
+    }
+
+    #[test]
+    fn header_summary_detects_attachments_only_for_multipart_mixed() {
+        let folder = FolderPath::new("INBOX").unwrap();
+        let uid = MessageUid::new(9).unwrap();
+
+        let alt_hdr = b"From: google@example.com\r\nSubject: Alert\r\nContent-Type: multipart/alternative; boundary=\"abc\"\r\n\r\n";
+        let rel_hdr = b"From: google@example.com\r\nSubject: Inline\r\nContent-Type: multipart/related; boundary=\"abc\"\r\n\r\n";
+        let mix_hdr = b"From: bob@example.com\r\nSubject: File\r\nContent-Type: multipart/mixed; boundary=\"abc\"\r\n\r\n";
+
+        assert!(
+            !parse_header_summary(&folder, uid, vec![], 100, alt_hdr)
+                .unwrap()
+                .has_attachments
+        );
+        assert!(
+            !parse_header_summary(&folder, uid, vec![], 100, rel_hdr)
+                .unwrap()
+                .has_attachments
+        );
+        assert!(
+            parse_header_summary(&folder, uid, vec![], 100, mix_hdr)
+                .unwrap()
+                .has_attachments
+        );
     }
 }

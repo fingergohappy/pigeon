@@ -31,7 +31,7 @@ use tokio_util::task::TaskTracker;
 use tracing::{debug, info, warn};
 
 use crate::accounts_config::{AccountConfig, SecretSourceConfig};
-use crate::actor::{ActorRegistry, spawn_account_actor};
+use crate::actor::{ActorOptions, ActorRegistry, spawn_account_actor_with_options};
 use crate::config::{DaemonConfig, StoreLocation};
 use crate::event_bus::EventBus;
 use crate::outbox_worker::{AccountSenderEntry, SenderRegistry, spawn_outbox_worker};
@@ -185,19 +185,25 @@ async fn start_account_backend(
     handles: &mut HashMap<AccountId, crate::actor::AccountHandle>,
     sender_entries: &mut HashMap<AccountId, AccountSenderEntry>,
 ) -> Result<(), MailError> {
+    let actor_opts = ActorOptions {
+        idle_enabled: true,
+        initial_sync: true,
+        ..ActorOptions::default()
+    };
     match acc.protocol {
         ProtocolKind::ImapSmtp => {
             let (backend, sender_entry) = build_imap_smtp_account(acc, secret_store)?;
             if let Some(entry) = sender_entry {
                 sender_entries.insert(acc.id.clone(), entry);
             }
-            let handle = spawn_account_actor(
+            let handle = spawn_account_actor_with_options(
                 acc.id.clone(),
                 backend,
                 store.clone(),
                 event_bus.clone(),
                 shutdown.clone(),
                 tracker,
+                actor_opts,
             );
             handles.insert(acc.id.clone(), handle);
             Ok(())
@@ -211,13 +217,14 @@ async fn start_account_backend(
                     rate_limit: Duration::from_millis(500),
                 },
             );
-            let handle = spawn_account_actor(
+            let handle = spawn_account_actor_with_options(
                 acc.id.clone(),
                 backend,
                 store.clone(),
                 event_bus.clone(),
                 shutdown.clone(),
                 tracker,
+                actor_opts,
             );
             handles.insert(acc.id.clone(), handle);
             Ok(())
@@ -239,13 +246,14 @@ async fn start_account_backend(
                     rate_limit: Duration::from_millis(500),
                 },
             );
-            let handle = spawn_account_actor(
+            let handle = spawn_account_actor_with_options(
                 acc.id.clone(),
                 backend,
                 store.clone(),
                 event_bus.clone(),
                 shutdown.clone(),
                 tracker,
+                actor_opts,
             );
             handles.insert(acc.id.clone(), handle);
             Ok(())
@@ -259,13 +267,14 @@ async fn start_account_backend(
                     rate_limit: Duration::from_millis(500),
                 },
             );
-            let handle = spawn_account_actor(
+            let handle = spawn_account_actor_with_options(
                 acc.id.clone(),
                 backend,
                 store.clone(),
                 event_bus.clone(),
                 shutdown.clone(),
                 tracker,
+                actor_opts,
             );
             handles.insert(acc.id.clone(), handle);
             Ok(())

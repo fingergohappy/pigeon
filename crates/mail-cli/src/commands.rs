@@ -503,7 +503,11 @@ fn print_response(resp: &Response, json: bool) -> Result<(), CliError> {
         }
         Response::Folders(list) => {
             for f in list {
-                writeln!(stdout, "{}  ({:?})", f.path, f.special_use)?;
+                if f.name == f.path.as_str() {
+                    writeln!(stdout, "{}  ({:?})", f.path, f.special_use)?;
+                } else {
+                    writeln!(stdout, "{}  [{}]  ({:?})", f.path, f.name, f.special_use)?;
+                }
             }
         }
         Response::Messages(list) => {

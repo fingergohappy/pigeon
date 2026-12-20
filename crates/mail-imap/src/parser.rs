@@ -105,6 +105,55 @@ pub fn parse_raw_message(
     })
 }
 
+/// 仅从邮件头（`BODY.PEEK[HEADER]`）解析 [`MessageSummary`]。
+///
+/// 与 [`parse_raw_message`] 的区别：头信息不包含正文分片，不能依赖 `parsed.attachments()`
+/// （否则 `multipart/related` 或 `multipart/alternative` 会被误判为带附件）；这里严格按顶层
+/// `Content-Type: multipart/mixed` 推断是否存在附件。
+pub fn parse_header_summary(
+    folder: &FolderPath,
+    uid: MessageUid,
+    flags: Vec<MessageFlag>,
+    size_bytes: u64,
+    raw_header: &[u8],
+) -> Result<MessageSummary, MailError> {
+    let parsed =
+        MessageParser::default()
+            .parse(raw_header)
+            .ok_or_else(|| MailError::ProtocolError {
+                protocol: "imap",
+                reason: format!("failed to parse header uid={uid} in `{folder}`"),
+            })?;
+
+    let subject = parsed.subject().unwrap_or_default().to_owned();
+    let from = extract_addresses(parsed.from());
+    let to = extract_addresses(parsed.to());
+    let date = parsed
+        .date()
+        .and_then(|dt| OffsetDateTime::from_unix_timestamp(dt.to_timestamp()).ok());
+    let message_id = parsed.message_id().and_then(normalize_message_id);
+    let has_attachments = parsed.content_type().is_some_and(|ct| {
+        ct.ctype().eq_ignore_ascii_case("multipart")
+            && ct
+                .subtype()
+                .is_some_and(|sub| sub.eq_ignore_ascii_case("mixed"))
+    });
+
+    Ok(MessageSummary {
+        folder: folder.clone(),
+        uid,
+        message_id,
+        subject,
+        from,
+        to,
+        date,
+        flags,
+        has_attachments,
+        size_bytes,
+        preview: None,
+    })
+}
+
 /// 从 `mail-parser` 的 `AddressList` 容错提取 [`EmailAddress`] 列表（跳过格式异常项）。
 fn extract_addresses(header: Option<AddressList<'_>>) -> Vec<EmailAddress> {
     let Some(list) = header else {

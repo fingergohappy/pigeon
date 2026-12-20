@@ -1108,6 +1108,7 @@ var = "PIGEON_TEST_UNUSED_VAR"
 
         let opts = ActorOptions {
             idle_enabled: true,
+            initial_sync: false,
             idle_folder: inbox.path.clone(),
             idle_timeout: std::time::Duration::from_secs(5),
             initial_backoff: std::time::Duration::from_secs(60),

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use mail_core::{
     AccountId, Folder, FolderPath, IdleWakeup, MailBackend, MailError, MessageDetail,
-    MessageSummary, MessageUid, OutgoingMessage,
+    MessageSummary, MessageUid, OutgoingMessage, SpecialUse,
 };
 use mail_protocol::{AccountConnectionState, AccountRuntimeStatus, Event};
 use mail_store::AsyncMailStore;
@@ -32,6 +32,8 @@ const ACTOR_QUEUE_CAPACITY: usize = 64;
 pub struct ActorOptions {
     /// 是否开启 `IMAP IDLE` 实时推送循环（关闭时仅按 CLI 命令按需连接）。
     pub idle_enabled: bool,
+    /// 启动后是否自动执行一次目录列表 + `INBOX` 增量同步（将最近邮件写入 SQLite + `FTS5`）。
+    pub initial_sync: bool,
     /// 监听推送的默认目录（通常为 `INBOX`）。
     pub idle_folder: FolderPath,
     /// 单轮 `IDLE` 等待超时（RFC 2177 建议不超过 29 分钟，默认 10 分钟）。
@@ -46,6 +48,7 @@ impl Default for ActorOptions {
     fn default() -> Self {
         Self {
             idle_enabled: false,
+            initial_sync: false,
             idle_folder: FolderPath::new("INBOX").unwrap_or_else(|_| unreachable!()),
             idle_timeout: Duration::from_secs(600),
             initial_backoff: Duration::from_secs(2),
@@ -296,6 +299,8 @@ where
     tracker.spawn(async move {
         let mut backoff = ExponentialBackoff::new(options.initial_backoff, options.max_backoff);
         let mut pending_backoff: Option<Duration> = None;
+        let mut initial_synced = false;
+        let mut idle_folder = options.idle_folder.clone();
 
         loop {
             // 先非阻塞优先处理 CLI 命令，保证交互请求不会被 `IDLE` 饿死。
@@ -353,6 +358,46 @@ where
                 }
             }
 
+            // 开启 `initial_sync` 时，启动后立即拉取目录与 INBOX 最近邮件写入 SQLite + FTS5。
+            if options.initial_sync && !initial_synced {
+                set_state(
+                    &account_id,
+                    &status_tx,
+                    &event_bus,
+                    AccountConnectionState::Connecting,
+                    None,
+                );
+                let sync_res = tokio::select! {
+                    () = shutdown.cancelled() => break,
+                    res = run_initial_sync(&account_id, &mut backend, &store, &event_bus, &mut idle_folder) => res,
+                };
+                match sync_res {
+                    Ok(()) => {
+                        initial_synced = true;
+                        backoff.reset();
+                        set_state(
+                            &account_id,
+                            &status_tx,
+                            &event_bus,
+                            AccountConnectionState::Idle,
+                            None,
+                        );
+                    }
+                    Err(err) => {
+                        let delay = backoff.next_delay();
+                        pending_backoff = Some(delay);
+                        set_state(
+                            &account_id,
+                            &status_tx,
+                            &event_bus,
+                            AccountConnectionState::Error,
+                            Some(err.to_string()),
+                        );
+                        continue;
+                    }
+                }
+            }
+
             // 进入一轮 `IDLE` 实时推送监听，同时监听退出令牌和 CLI 命令。
             tokio::select! {
                 () = shutdown.cancelled() => {
@@ -363,10 +408,10 @@ where
                     let Some(cmd) = maybe_cmd else { break; };
                     handle_single_cmd(&account_id, &mut backend, &store, &event_bus, &status_tx, cmd).await;
                 }
-                idle_res = backend.idle_once(&options.idle_folder, options.idle_timeout) => {
+                idle_res = backend.idle_once(&idle_folder, options.idle_timeout) => {
                     match idle_res {
                         Ok(IdleWakeup::MailboxChanged) => {
-                            if let Err(err) = reconcile_folder(&account_id, &mut backend, &store, &event_bus, &options.idle_folder).await {
+                            if let Err(err) = reconcile_folder(&account_id, &mut backend, &store, &event_bus, &idle_folder).await {
                                 let delay = backoff.next_delay();
                                 pending_backoff = Some(delay);
                                 set_state(&account_id, &status_tx, &event_bus, AccountConnectionState::Error, Some(err.to_string()));
@@ -415,6 +460,26 @@ where
         tx,
         status_rx,
     }
+}
+
+/// 启动期执行一次目录同步与默认收件箱对账，确保 `status` 立刻进入 `Idle` 且 `FTS5` 搜索立即可用。
+async fn run_initial_sync<B: MailBackend>(
+    account_id: &AccountId,
+    backend: &mut B,
+    store: &AsyncMailStore,
+    event_bus: &EventBus,
+    idle_folder: &mut FolderPath,
+) -> Result<(), MailError> {
+    let folders = backend.list_folders().await?;
+    for folder in &folders {
+        if folder.special_use == Some(SpecialUse::Inbox) {
+            *idle_folder = folder.path.clone();
+        }
+        store
+            .upsert_folder(account_id.clone(), folder.clone())
+            .await?;
+    }
+    reconcile_folder(account_id, backend, store, event_bus, idle_folder).await
 }
 
 /// 统一执行单条命令并更新账号连接状态快照。

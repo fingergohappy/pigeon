@@ -25,7 +25,7 @@ use tracing::{debug, info};
 
 use crate::config::{ImapConfig, ImapSecurity};
 use crate::draft::build_raw_draft;
-use crate::parser::{map_imap_flag, parse_raw_message};
+use crate::parser::{map_imap_flag, parse_header_summary, parse_raw_message};
 use crate::special_use::{detect_special_use, find_drafts_folder, find_sent_folder};
 use crate::utf7::decode_modified_utf7;
 
@@ -558,8 +558,8 @@ where
         let flags = fetch.flags().map(map_imap_flag).collect();
         let size_bytes = u64::from(fetch.size.unwrap_or(0));
         let header_bytes = fetch.header().unwrap_or(&[]);
-        match parse_raw_message(folder, uid, flags, size_bytes, header_bytes) {
-            Ok(detail) => summaries.push(detail.summary),
+        match parse_header_summary(folder, uid, flags, size_bytes, header_bytes) {
+            Ok(summary) => summaries.push(summary),
             Err(err) => {
                 debug!(folder = %folder, uid = %uid, error = %err, "skipping unparseable header");
             }
