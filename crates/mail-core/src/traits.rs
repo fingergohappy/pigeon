@@ -1,10 +1,13 @@
 //! 协议后端与凭证存储核心抽象。
 
 use std::future::Future;
+use std::time::Duration;
 
 use crate::error::MailError;
 use crate::ids::{AccountId, FolderPath, MessageUid, SecretValue};
-use crate::model::{Folder, MessageDetail, MessageSummary, OutgoingMessage};
+use crate::model::{
+    Folder, IdleWakeup, MessageDetail, MessageSummary, OutgoingMessage, SyncCursor, SyncReport,
+};
 
 /// 邮件协议后端统一异步抽象（IMAP / JMAP / Gmail API / Microsoft Graph）。
 ///
@@ -58,6 +61,25 @@ pub trait MailBackend: Send {
         folder: Option<&FolderPath>,
         raw_rfc5322: &[u8],
     ) -> impl Future<Output = Result<(FolderPath, MessageUid), MailError>> + Send;
+
+    /// 基于本地 [`SyncCursor`] 执行一次目录增量同步与 `UIDVALIDITY` 对账。
+    fn sync_folder(
+        &mut self,
+        folder: &FolderPath,
+        cursor: Option<&SyncCursor>,
+    ) -> impl Future<Output = Result<SyncReport, MailError>> + Send;
+
+    /// 进入一次受超时保护的推送等待（例如 `IMAP IDLE`）。
+    ///
+    /// 后端若不支持推送，应返回 `Ok(IdleWakeup::Timeout)` 让 Actor 回退到定时对账。
+    fn idle_once(
+        &mut self,
+        folder: &FolderPath,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<IdleWakeup, MailError>> + Send;
+
+    /// 发送轻量心跳（如 IMAP `NOOP`）以主动探测 TCP 半开假死连接。
+    fn noop(&mut self) -> impl Future<Output = Result<(), MailError>> + Send;
 }
 
 /// 邮件外发传输层统一异步抽象（SMTP / Gmail API / JMAP）。

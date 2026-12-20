@@ -243,3 +243,27 @@ pub struct SyncCursor {
     /// 最高 `MODSEQ`（支持 `CONDSTORE` 时用于增量拉取变更）。
     pub highest_modseq: Option<ModSeq>,
 }
+
+/// 单次目录增量同步与对账结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncReport {
+    /// 已同步目录。
+    pub folder: FolderPath,
+    /// 本次新增/更新的完整邮件列表。
+    pub new_messages: Vec<MessageDetail>,
+    /// 远端 `UIDVALIDITY` 是否发生变化（若为 `true`，调用方须先清空本地目录缓存再写入）。
+    pub uid_validity_reset: bool,
+    /// 同步完成后的最新游标。
+    pub cursor: SyncCursor,
+}
+
+/// `IMAP IDLE`（或等价长连接推送）单次等待唤醒原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleWakeup {
+    /// 服务器推送了邮箱变更通知（应立即触发增量对账）。
+    MailboxChanged,
+    /// 到达超时窗口（正常轮转，可发送 `NOOP` 保活检测半开连接）。
+    Timeout,
+    /// 连接断开或后端暂不支持推送。
+    Disconnected,
+}

@@ -7,11 +7,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_imap::Session;
+use async_imap::extensions::idle::IdleResponse;
 use async_imap::types::Fetch;
 use futures_util::TryStreamExt;
 use mail_core::{
-    AccountId, Folder, FolderPath, MailBackend, MailError, MessageDetail, MessageSummary,
-    MessageUid, OutgoingMessage, SecretValue,
+    AccountId, Folder, FolderPath, IdleWakeup, MailBackend, MailError, MessageDetail,
+    MessageSummary, MessageUid, ModSeq, OutgoingMessage, SecretValue, SyncCursor, SyncReport,
+    UidValidity,
 };
 use rustls::ClientConfig;
 use rustls::RootCertStore;
@@ -274,6 +276,80 @@ impl MailBackend for ImapBackend {
         }
         res.map(|uid| (target_folder, uid))
     }
+
+    async fn sync_folder(
+        &mut self,
+        folder: &FolderPath,
+        cursor: Option<&SyncCursor>,
+    ) -> Result<SyncReport, MailError> {
+        let session = self.ensure_connected().await?;
+        let res = match session {
+            ImapSession::Tls(s) => sync_folder_inner(s, folder, cursor).await,
+            ImapSession::Plain(s) => sync_folder_inner(s, folder, cursor).await,
+        };
+        if res.is_err() {
+            self.reset_session();
+        }
+        res
+    }
+
+    async fn idle_once(
+        &mut self,
+        folder: &FolderPath,
+        timeout: Duration,
+    ) -> Result<IdleWakeup, MailError> {
+        // 先确保已连接，再用 `Option::take()` 取出会话所有权交给 `session.idle()`，
+        // 结束后通过 `done().await` 再把会话放回 `self.session`（经典 Rust 所有权流转）。
+        let _ = self.ensure_connected().await?;
+        let Some(owned_session) = self.session.take() else {
+            return Ok(IdleWakeup::Disconnected);
+        };
+
+        match owned_session {
+            ImapSession::Tls(mut s) => {
+                if s.examine(folder.as_str()).await.is_err() {
+                    return Ok(IdleWakeup::Disconnected);
+                }
+                match run_idle_inner(*s, timeout).await {
+                    Ok((session, wakeup)) => {
+                        self.session = Some(ImapSession::Tls(Box::new(session)));
+                        Ok(wakeup)
+                    }
+                    Err(err) => {
+                        debug!(account = %self.account_id, error = %err, "imap IDLE failed");
+                        Err(err)
+                    }
+                }
+            }
+            ImapSession::Plain(mut s) => {
+                if s.examine(folder.as_str()).await.is_err() {
+                    return Ok(IdleWakeup::Disconnected);
+                }
+                match run_idle_inner(*s, timeout).await {
+                    Ok((session, wakeup)) => {
+                        self.session = Some(ImapSession::Plain(Box::new(session)));
+                        Ok(wakeup)
+                    }
+                    Err(err) => {
+                        debug!(account = %self.account_id, error = %err, "imap IDLE failed");
+                        Err(err)
+                    }
+                }
+            }
+        }
+    }
+
+    async fn noop(&mut self) -> Result<(), MailError> {
+        let session = self.ensure_connected().await?;
+        let res = match session {
+            ImapSession::Tls(s) => s.noop().await.map_err(imap_err),
+            ImapSession::Plain(s) => s.noop().await.map_err(imap_err),
+        };
+        if res.is_err() {
+            self.reset_session();
+        }
+        res
+    }
 }
 
 /// 构建纯 `rustls` 客户端配置（显式使用 `ring` 密码学 provider + Mozilla 根证书）。
@@ -519,6 +595,116 @@ where
     }
 
     Ok(None)
+}
+
+/// 泛型实现 `UIDVALIDITY` 校验 + 增量 UID 拉取对账（首次同步最多取最近 50 封避免全量拉爆）。
+async fn sync_folder_inner<T>(
+    session: &mut Session<T>,
+    folder: &FolderPath,
+    cursor: Option<&SyncCursor>,
+) -> Result<SyncReport, MailError>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    const INITIAL_SYNC_WINDOW: usize = 50;
+
+    let mailbox = session.examine(folder.as_str()).await.map_err(imap_err)?;
+    let remote_validity = UidValidity::new(mailbox.uid_validity.unwrap_or(1).max(1))?;
+    let remote_next = MessageUid::new(mailbox.uid_next.unwrap_or(1).max(1))?;
+    let remote_modseq = mailbox.highest_modseq.map(ModSeq::new);
+
+    let uid_validity_reset = cursor.is_some_and(|c| c.uid_validity != remote_validity);
+
+    let search_query = match cursor {
+        Some(c) if !uid_validity_reset => format!("UID {}:*", c.uid_next.get()),
+        _ => "ALL".to_owned(),
+    };
+    let mut uids: Vec<u32> = session
+        .uid_search(&search_query)
+        .await
+        .map_err(imap_err)?
+        .into_iter()
+        .collect();
+    if let Some(c) = cursor
+        && !uid_validity_reset
+    {
+        // RFC 3501 的 `UID N:*` 在没有 >=N 的邮件时会把最大 UID 也返回，这里必须严格过滤掉旧 UID。
+        uids.retain(|&u| u >= c.uid_next.get());
+    }
+    uids.sort_unstable();
+    if (cursor.is_none() || uid_validity_reset) && uids.len() > INITIAL_SYNC_WINDOW {
+        let start = uids.len() - INITIAL_SYNC_WINDOW;
+        uids = uids[start..].to_vec();
+    }
+
+    let mut new_messages = Vec::with_capacity(uids.len());
+    if !uids.is_empty() {
+        let uid_set = uids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let fetches: Vec<Fetch> = session
+            .uid_fetch(&uid_set, "(UID FLAGS RFC822.SIZE BODY.PEEK[])")
+            .await
+            .map_err(imap_err)?
+            .try_collect()
+            .await
+            .map_err(imap_err)?;
+        for fetch in fetches {
+            let Some(raw_uid) = fetch.uid else { continue };
+            let Ok(uid) = MessageUid::new(raw_uid) else {
+                continue;
+            };
+            let flags = fetch.flags().map(map_imap_flag).collect();
+            let size_bytes = u64::from(fetch.size.unwrap_or(0));
+            let Some(raw) = fetch.body() else { continue };
+            if let Ok(detail) = parse_raw_message(folder, uid, flags, size_bytes, raw) {
+                new_messages.push(detail);
+            }
+        }
+    }
+
+    let max_seen = new_messages
+        .iter()
+        .map(|m| m.summary.uid.get())
+        .max()
+        .and_then(|u| u.checked_add(1))
+        .unwrap_or_else(|| remote_next.get());
+    let next_uid = MessageUid::new(max_seen.max(remote_next.get()))?;
+
+    Ok(SyncReport {
+        folder: folder.clone(),
+        new_messages,
+        uid_validity_reset,
+        cursor: SyncCursor {
+            folder: folder.clone(),
+            uid_validity: remote_validity,
+            uid_next: next_uid,
+            highest_modseq: remote_modseq,
+        },
+    })
+}
+
+/// 泛型执行单轮 `IMAP IDLE` 等待并归还会话所有权。
+async fn run_idle_inner<T>(
+    session: Session<T>,
+    timeout: Duration,
+) -> Result<(Session<T>, IdleWakeup), MailError>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    let mut handle = session.idle();
+    handle.init().await.map_err(imap_err)?;
+    let (wait_fut, _interrupt) = handle.wait_with_timeout(timeout);
+    let resp = wait_fut.await.map_err(imap_err)?;
+    let session = handle.done().await.map_err(imap_err)?;
+
+    let wakeup = match resp {
+        IdleResponse::NewData(_) => IdleWakeup::MailboxChanged,
+        IdleResponse::Timeout | IdleResponse::ManualInterrupt => IdleWakeup::Timeout,
+    };
+    Ok((session, wakeup))
 }
 
 /// 将 `async-imap` 错误统一包装为 [`MailError::ProtocolError`]。

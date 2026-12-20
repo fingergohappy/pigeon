@@ -113,7 +113,7 @@
 | **M2 本地存储与全文检索** | ✅ `m2` | `mail-store`：SQLite WAL + FTS5 全文搜索 + Schema 迁移 + 同步游标与 Outbox 状态表 + 接入 Daemon | `rusqlite` 事务、**异步 Tokio 桥接同步 SQLite（专用线程 + `mpsc`/`oneshot`）** | `migrations.rs` → `outbox.rs` → `store.rs` → `async_store.rs` |
 | **M3 账号配置与 IMAP 收信** | ✅ `m3` | TOML 配置 + 跨平台 `SecretStore`（`env` / `0600` 文件 / `command`）+ `AccountActor` + `mail-imap`（RFC 6154、目录/列表/正文、移动、原位 `\Draft \Seen` 草稿）+ CLI 全命令 | Actor 并发模型（`mpsc` + `oneshot` + `watch`）、`&mut self` 无锁独占连接、`rustls`、`mail-parser` MIME 解析 | `accounts_config.rs` → `secret_store.rs` → `actor.rs` → `mail-imap/src/draft.rs` → `mail-imap/src/client.rs` |
 | **M4 SMTP 发信与幂等队列** | ✅ `m4` | `mail-smtp`（`lettre` 隐式 TLS `465` / STARTTLS `587`、MIME/附件、线程头 `In-Reply-To`/`References`）+ Outbox Worker 幂等执行 + `--save-to` + 群发限速断点续发 + CLI `send`/`reply`/`bulk-send` | 后台 Worker 调度、`DynSender` 抽象、幂等状态机流转、限速 | `mail-smtp/src/reply.rs` → `merge.rs` → `client.rs` → `outbox_worker.rs` |
-| **M5 实时推送与断线自愈** | ⬜ `m5` | `IMAP IDLE` 接通 `EventBus`（`watch --json` 推送真实新邮件）+ 心跳防半开假死 + 断线重连与 `UIDVALIDITY`/`CONDSTORE` 对账 | 复杂 `tokio::select!` 状态机、长连接自愈 | 待 M5 完成后补齐 |
+| **M5 实时推送与断线自愈** | ✅ `m5` | `IMAP IDLE` 接通 `EventBus`（`watch --json` 推送真实新邮件）+ 心跳 `NOOP` 防半开假死 + 指数退避重连与 `UIDVALIDITY` 游标对账 | 复杂 `tokio::select!` 状态机、`Option::take()` 所有权流转、指数退避 | `backoff.rs` → `actor.rs` → `mail-imap/src/client.rs` |
 | **M6 OAuth2 / 多协议与 Linux 发布** | ⬜ `m6` | Google / Microsoft OAuth2（`XOAUTH2` + `refresh_token` 自动续期 + 无头授权引导 CLI）+ JMAP / Gmail REST API / Microsoft Graph API 后端 + `systemd` unit 部署示例 + Release LTO 优化与 Linux 交叉编译发布 | OAuth2 续期状态机、零成本多后端抽象（`MailBackend`）、打包优化 | 待 M6 完成后补齐 |
 
 ---

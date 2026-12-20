@@ -3,14 +3,16 @@
 //! 设计要点（零 `Arc<Mutex<>>` 锁竞争）：
 //! - `AccountActor<B>` 独占 `backend: B`（泛型约束 [`MailBackend`]），
 //!   外部只能通过 `mpsc::Sender<ActorCommand>` 发送命令，并用 `oneshot` 接回结果；
-//! - 实时状态快照通过 `tokio::sync::watch` 无锁发布，供 `pigeon status` 瞬间读取；
-//! - 所有拉取到的目录与邮件自动异步写回 `AsyncMailStore` 本地缓存，并向 `EventBus` 广播事件。
+//! - M5 升级：通过 [`ActorOptions`] 可开启 `IMAP IDLE` 实时推送、超时 `NOOP` 心跳保活、
+//!   `UIDVALIDITY` 游标对账以及断线指数退避自动重连；
+//! - 实时状态快照通过 `tokio::sync::watch` 无锁发布，供 `pigeon status` 瞬间读取。
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use mail_core::{
-    AccountId, Folder, FolderPath, MailBackend, MailError, MessageDetail, MessageSummary,
-    MessageUid, OutgoingMessage,
+    AccountId, Folder, FolderPath, IdleWakeup, MailBackend, MailError, MessageDetail,
+    MessageSummary, MessageUid, OutgoingMessage,
 };
 use mail_protocol::{AccountConnectionState, AccountRuntimeStatus, Event};
 use mail_store::AsyncMailStore;
@@ -19,10 +21,38 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, warn};
 
+use crate::backoff::ExponentialBackoff;
 use crate::event_bus::EventBus;
 
 /// Actor 命令队列默认容量（提供背压）。
 const ACTOR_QUEUE_CAPACITY: usize = 64;
+
+/// `AccountActor` 运行时推送、心跳与退避参数。
+#[derive(Debug, Clone)]
+pub struct ActorOptions {
+    /// 是否开启 `IMAP IDLE` 实时推送循环（关闭时仅按 CLI 命令按需连接）。
+    pub idle_enabled: bool,
+    /// 监听推送的默认目录（通常为 `INBOX`）。
+    pub idle_folder: FolderPath,
+    /// 单轮 `IDLE` 等待超时（RFC 2177 建议不超过 29 分钟，默认 10 分钟）。
+    pub idle_timeout: Duration,
+    /// 断线重连初始退避时长。
+    pub initial_backoff: Duration,
+    /// 断线重连最大退避时长。
+    pub max_backoff: Duration,
+}
+
+impl Default for ActorOptions {
+    fn default() -> Self {
+        Self {
+            idle_enabled: false,
+            idle_folder: FolderPath::new("INBOX").unwrap_or_else(|_| unreachable!()),
+            idle_timeout: Duration::from_secs(600),
+            initial_backoff: Duration::from_secs(2),
+            max_backoff: Duration::from_secs(300),
+        }
+    }
+}
 
 /// 外部发往 [`AccountActor`] 的命令消息（每个分支自带一个一次性回包通道 `oneshot`）。
 enum ActorCommand {
@@ -160,7 +190,7 @@ impl AccountHandle {
         self.recv_reply(rx).await
     }
 
-    /// 向 Actor 队列发送命令（若 Actor 已退出则返回 `AccountNotFound` 或内部错误）。
+    /// 向 Actor 队列发送命令。
     async fn send_cmd(&self, cmd: ActorCommand) -> Result<(), MailError> {
         self.tx.send(cmd).await.map_err(|_| {
             MailError::Internal(format!("account actor `{}` has stopped", self.account_id))
@@ -217,14 +247,39 @@ impl ActorRegistry {
     }
 }
 
-/// 泛型 `AccountActor`：启动后会一直运行在独立异步任务中，直到取消令牌触发或所有句柄 Drop。
+/// 使用默认参数（按需连接，不主动开启 `IDLE`）启动 `AccountActor`。
 pub fn spawn_account_actor<B>(
+    account_id: AccountId,
+    backend: B,
+    store: AsyncMailStore,
+    event_bus: EventBus,
+    shutdown: CancellationToken,
+    tracker: &TaskTracker,
+) -> AccountHandle
+where
+    B: MailBackend + 'static,
+{
+    spawn_account_actor_with_options(
+        account_id,
+        backend,
+        store,
+        event_bus,
+        shutdown,
+        tracker,
+        ActorOptions::default(),
+    )
+}
+
+/// 使用自定义 [`ActorOptions`] 启动 `AccountActor`（可开启 `IDLE` 推送、心跳与退避重连）。
+#[allow(clippy::too_many_lines)]
+pub fn spawn_account_actor_with_options<B>(
     account_id: AccountId,
     mut backend: B,
     store: AsyncMailStore,
     event_bus: EventBus,
     shutdown: CancellationToken,
     tracker: &TaskTracker,
+    options: ActorOptions,
 ) -> AccountHandle
 where
     B: MailBackend + 'static,
@@ -239,43 +294,113 @@ where
     let handle_id = account_id.clone();
 
     tracker.spawn(async move {
+        let mut backoff = ExponentialBackoff::new(options.initial_backoff, options.max_backoff);
+        let mut pending_backoff: Option<Duration> = None;
+
         loop {
+            // 先非阻塞优先处理 CLI 命令，保证交互请求不会被 `IDLE` 饿死。
+            while let Ok(cmd) = rx.try_recv() {
+                set_state(
+                    &account_id,
+                    &status_tx,
+                    &event_bus,
+                    AccountConnectionState::Syncing,
+                    None,
+                );
+                match execute_command(&account_id, &mut backend, &store, &event_bus, cmd).await {
+                    None => {
+                        backoff.reset();
+                        pending_backoff = None;
+                        set_state(
+                            &account_id,
+                            &status_tx,
+                            &event_bus,
+                            AccountConnectionState::Idle,
+                            None,
+                        );
+                    }
+                    Some(msg) => set_state(
+                        &account_id,
+                        &status_tx,
+                        &event_bus,
+                        AccountConnectionState::Error,
+                        Some(msg),
+                    ),
+                }
+            }
+
+            if !options.idle_enabled {
+                tokio::select! {
+                    () = shutdown.cancelled() => break,
+                    maybe_cmd = rx.recv() => {
+                        let Some(cmd) = maybe_cmd else { break; };
+                        handle_single_cmd(&account_id, &mut backend, &store, &event_bus, &status_tx, cmd).await;
+                    }
+                }
+                continue;
+            }
+
+            // 处于断线退避窗口时：一边倒计时等待重连，一边仍及时响应退出与 CLI 命令。
+            if let Some(delay) = pending_backoff.take() {
+                tokio::select! {
+                    () = shutdown.cancelled() => break,
+                    maybe_cmd = rx.recv() => {
+                        let Some(cmd) = maybe_cmd else { break; };
+                        handle_single_cmd(&account_id, &mut backend, &store, &event_bus, &status_tx, cmd).await;
+                        continue;
+                    }
+                    () = tokio::time::sleep(delay) => {}
+                }
+            }
+
+            // 进入一轮 `IDLE` 实时推送监听，同时监听退出令牌和 CLI 命令。
             tokio::select! {
                 () = shutdown.cancelled() => {
                     debug!(account = %account_id, "account actor stopping due to shutdown");
                     break;
                 }
                 maybe_cmd = rx.recv() => {
-                    let Some(cmd) = maybe_cmd else {
-                        break;
-                    };
-                    set_state(
-                        &account_id,
-                        &status_tx,
-                        &event_bus,
-                        AccountConnectionState::Syncing,
-                        None,
-                    );
-                    let err_msg = execute_command(&account_id, &mut backend, &store, &event_bus, cmd).await;
-                    match err_msg {
-                        None => set_state(
-                            &account_id,
-                            &status_tx,
-                            &event_bus,
-                            AccountConnectionState::Idle,
-                            None,
-                        ),
-                        Some(msg) => set_state(
-                            &account_id,
-                            &status_tx,
-                            &event_bus,
-                            AccountConnectionState::Error,
-                            Some(msg),
-                        ),
+                    let Some(cmd) = maybe_cmd else { break; };
+                    handle_single_cmd(&account_id, &mut backend, &store, &event_bus, &status_tx, cmd).await;
+                }
+                idle_res = backend.idle_once(&options.idle_folder, options.idle_timeout) => {
+                    match idle_res {
+                        Ok(IdleWakeup::MailboxChanged) => {
+                            if let Err(err) = reconcile_folder(&account_id, &mut backend, &store, &event_bus, &options.idle_folder).await {
+                                let delay = backoff.next_delay();
+                                pending_backoff = Some(delay);
+                                set_state(&account_id, &status_tx, &event_bus, AccountConnectionState::Error, Some(err.to_string()));
+                            } else {
+                                backoff.reset();
+                                set_state(&account_id, &status_tx, &event_bus, AccountConnectionState::Idle, None);
+                            }
+                        }
+                        Ok(IdleWakeup::Timeout) => {
+                            // 超时后发一条轻量 `NOOP` 主动探测半开假死连接。
+                            if let Err(err) = backend.noop().await {
+                                let delay = backoff.next_delay();
+                                pending_backoff = Some(delay);
+                                set_state(&account_id, &status_tx, &event_bus, AccountConnectionState::Error, Some(err.to_string()));
+                            } else {
+                                backoff.reset();
+                                set_state(&account_id, &status_tx, &event_bus, AccountConnectionState::Idle, None);
+                            }
+                        }
+                        Ok(IdleWakeup::Disconnected) => {
+                            let delay = backoff.next_delay();
+                            pending_backoff = Some(delay);
+                            set_state(&account_id, &status_tx, &event_bus, AccountConnectionState::Error, Some("idle disconnected".to_owned()));
+                        }
+                        Err(err) => {
+                            let delay = backoff.next_delay();
+                            pending_backoff = Some(delay);
+                            set_state(&account_id, &status_tx, &event_bus, AccountConnectionState::Error, Some(err.to_string()));
+                        }
                     }
                 }
             }
         }
+
         set_state(
             &account_id,
             &status_tx,
@@ -292,9 +417,82 @@ where
     }
 }
 
+/// 统一执行单条命令并更新账号连接状态快照。
+async fn handle_single_cmd<B: MailBackend>(
+    account_id: &AccountId,
+    backend: &mut B,
+    store: &AsyncMailStore,
+    event_bus: &EventBus,
+    status_tx: &watch::Sender<AccountRuntimeStatus>,
+    cmd: ActorCommand,
+) {
+    set_state(
+        account_id,
+        status_tx,
+        event_bus,
+        AccountConnectionState::Syncing,
+        None,
+    );
+    match execute_command(account_id, backend, store, event_bus, cmd).await {
+        None => set_state(
+            account_id,
+            status_tx,
+            event_bus,
+            AccountConnectionState::Idle,
+            None,
+        ),
+        Some(msg) => set_state(
+            account_id,
+            status_tx,
+            event_bus,
+            AccountConnectionState::Error,
+            Some(msg),
+        ),
+    }
+}
+
+/// 执行单次目录增量对账：处理 `UIDVALIDITY` 重置、落盘游标与邮件、广播 `NewMail` 与 `SyncCompleted`。
+async fn reconcile_folder<B: MailBackend>(
+    account_id: &AccountId,
+    backend: &mut B,
+    store: &AsyncMailStore,
+    event_bus: &EventBus,
+    folder: &FolderPath,
+) -> Result<(), MailError> {
+    let cursor = store
+        .get_sync_cursor(account_id.clone(), folder.clone())
+        .await?;
+    let report = backend.sync_folder(folder, cursor.as_ref()).await?;
+
+    if report.uid_validity_reset {
+        store
+            .clear_folder_messages(account_id.clone(), folder.clone())
+            .await?;
+    }
+
+    for detail in &report.new_messages {
+        store
+            .upsert_message(account_id.clone(), detail.clone())
+            .await?;
+        event_bus.publish(Event::NewMail {
+            account: account_id.clone(),
+            summary: Box::new(detail.summary.clone()),
+        });
+    }
+
+    store
+        .upsert_sync_cursor(account_id.clone(), report.cursor)
+        .await?;
+    let updated_count = u32::try_from(report.new_messages.len()).unwrap_or(u32::MAX);
+    event_bus.publish(Event::SyncCompleted {
+        account: account_id.clone(),
+        folder: folder.clone(),
+        updated_count,
+    });
+    Ok(())
+}
+
 /// 在 Actor 独占的 `&mut B` 上执行单条命令，并把结果回写 SQLite 缓存与 `EventBus`。
-///
-/// 返回 `Some(错误信息)` 表示本次远端操作失败（用于更新账号运行态）。
 async fn execute_command<B: MailBackend>(
     account_id: &AccountId,
     backend: &mut B,

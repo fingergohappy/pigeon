@@ -2,6 +2,7 @@
 
 pub mod accounts_config;
 pub mod actor;
+pub mod backoff;
 pub mod config;
 pub mod event_bus;
 pub mod outbox_worker;
@@ -12,7 +13,11 @@ pub use accounts_config::{
     AccountConfig, ImapAccountConfig, PigeonConfig, SecretSourceConfig, SmtpAccountConfig,
     default_config_path, load_config_or_default, parse_config_toml,
 };
-pub use actor::{AccountHandle, ActorRegistry, spawn_account_actor};
+pub use actor::{
+    AccountHandle, ActorOptions, ActorRegistry, spawn_account_actor,
+    spawn_account_actor_with_options,
+};
+pub use backoff::ExponentialBackoff;
 pub use config::{DEFAULT_EVENT_BUS_CAPACITY, DaemonConfig, StoreLocation};
 pub use event_bus::EventBus;
 pub use outbox_worker::{AccountSenderEntry, DynSender, SenderRegistry, spawn_outbox_worker};
@@ -486,6 +491,38 @@ var = "PIGEON_TEST_UNUSED_VAR"
                 .unwrap_or_else(|| FolderPath::new("Sent").unwrap());
             std::future::ready(Ok((target, MessageUid::new(88).unwrap())))
         }
+
+        fn sync_folder(
+            &mut self,
+            folder: &FolderPath,
+            _cursor: Option<&mail_core::SyncCursor>,
+        ) -> impl std::future::Future<Output = Result<mail_core::SyncReport, MailError>> + Send
+        {
+            std::future::ready(Ok(mail_core::SyncReport {
+                folder: folder.clone(),
+                new_messages: Vec::new(),
+                uid_validity_reset: false,
+                cursor: mail_core::SyncCursor {
+                    folder: folder.clone(),
+                    uid_validity: mail_core::UidValidity::new(1).unwrap(),
+                    uid_next: MessageUid::new(2).unwrap(),
+                    highest_modseq: None,
+                },
+            }))
+        }
+
+        fn idle_once(
+            &mut self,
+            _folder: &FolderPath,
+            _timeout: std::time::Duration,
+        ) -> impl std::future::Future<Output = Result<mail_core::IdleWakeup, MailError>> + Send
+        {
+            std::future::ready(Ok(mail_core::IdleWakeup::Timeout))
+        }
+
+        fn noop(&mut self) -> impl std::future::Future<Output = Result<(), MailError>> + Send {
+            std::future::ready(Ok(()))
+        }
     }
 
     struct FlakyArchiveBackend {
@@ -562,6 +599,38 @@ var = "PIGEON_TEST_UNUSED_VAR"
                     .unwrap_or_else(|| FolderPath::new("Sent").unwrap());
                 std::future::ready(Ok((target, MessageUid::new(99).unwrap())))
             }
+        }
+
+        fn sync_folder(
+            &mut self,
+            folder: &FolderPath,
+            _cursor: Option<&mail_core::SyncCursor>,
+        ) -> impl std::future::Future<Output = Result<mail_core::SyncReport, MailError>> + Send
+        {
+            std::future::ready(Ok(mail_core::SyncReport {
+                folder: folder.clone(),
+                new_messages: Vec::new(),
+                uid_validity_reset: false,
+                cursor: mail_core::SyncCursor {
+                    folder: folder.clone(),
+                    uid_validity: mail_core::UidValidity::new(1).unwrap(),
+                    uid_next: MessageUid::new(1).unwrap(),
+                    highest_modseq: None,
+                },
+            }))
+        }
+
+        fn idle_once(
+            &mut self,
+            _folder: &FolderPath,
+            _timeout: std::time::Duration,
+        ) -> impl std::future::Future<Output = Result<mail_core::IdleWakeup, MailError>> + Send
+        {
+            std::future::ready(Ok(mail_core::IdleWakeup::Timeout))
+        }
+
+        fn noop(&mut self) -> impl std::future::Future<Output = Result<(), MailError>> + Send {
+            std::future::ready(Ok(()))
         }
     }
 
@@ -862,5 +931,221 @@ var = "PIGEON_TEST_UNUSED_VAR"
 
         handle.shutdown();
         handle.wait().await.unwrap();
+    }
+
+    struct IdlePushBackend {
+        pushed: bool,
+        sync_calls: std::sync::Arc<std::sync::atomic::AtomicU32>,
+        uid_validity_reset_on_first: bool,
+        new_msg: MessageDetail,
+    }
+
+    impl mail_core::MailBackend for IdlePushBackend {
+        fn list_folders(
+            &mut self,
+        ) -> impl std::future::Future<Output = Result<Vec<Folder>, MailError>> + Send {
+            std::future::ready(Ok(Vec::new()))
+        }
+
+        fn fetch_summaries(
+            &mut self,
+            _folder: &FolderPath,
+            _limit: u32,
+            _offset: u32,
+        ) -> impl std::future::Future<Output = Result<Vec<MessageSummary>, MailError>> + Send
+        {
+            std::future::ready(Ok(Vec::new()))
+        }
+
+        fn fetch_message(
+            &mut self,
+            folder: &FolderPath,
+            uid: MessageUid,
+        ) -> impl std::future::Future<Output = Result<MessageDetail, MailError>> + Send {
+            std::future::ready(Err(MailError::MessageNotFound {
+                folder: folder.clone(),
+                uid,
+            }))
+        }
+
+        fn save_draft(
+            &mut self,
+            folder: Option<&FolderPath>,
+            _message: &OutgoingMessage,
+        ) -> impl std::future::Future<Output = Result<(FolderPath, MessageUid), MailError>> + Send
+        {
+            std::future::ready(Ok((
+                folder
+                    .cloned()
+                    .unwrap_or_else(|| FolderPath::new("Drafts").unwrap()),
+                MessageUid::new(1).unwrap(),
+            )))
+        }
+
+        fn move_message(
+            &mut self,
+            _from: &FolderPath,
+            _uid: MessageUid,
+            _to: &FolderPath,
+        ) -> impl std::future::Future<Output = Result<Option<MessageUid>, MailError>> + Send
+        {
+            std::future::ready(Ok(None))
+        }
+
+        fn append_message(
+            &mut self,
+            folder: Option<&FolderPath>,
+            _raw_rfc5322: &[u8],
+        ) -> impl std::future::Future<Output = Result<(FolderPath, MessageUid), MailError>> + Send
+        {
+            std::future::ready(Ok((
+                folder
+                    .cloned()
+                    .unwrap_or_else(|| FolderPath::new("Sent").unwrap()),
+                MessageUid::new(1).unwrap(),
+            )))
+        }
+
+        fn sync_folder(
+            &mut self,
+            folder: &FolderPath,
+            _cursor: Option<&mail_core::SyncCursor>,
+        ) -> impl std::future::Future<Output = Result<mail_core::SyncReport, MailError>> + Send
+        {
+            self.sync_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let reset = self.uid_validity_reset_on_first;
+            self.uid_validity_reset_on_first = false;
+            std::future::ready(Ok(mail_core::SyncReport {
+                folder: folder.clone(),
+                new_messages: vec![self.new_msg.clone()],
+                uid_validity_reset: reset,
+                cursor: mail_core::SyncCursor {
+                    folder: folder.clone(),
+                    uid_validity: mail_core::UidValidity::new(222).unwrap(),
+                    uid_next: MessageUid::new(11).unwrap(),
+                    highest_modseq: None,
+                },
+            }))
+        }
+
+        fn idle_once(
+            &mut self,
+            _folder: &FolderPath,
+            _timeout: std::time::Duration,
+        ) -> impl std::future::Future<Output = Result<mail_core::IdleWakeup, MailError>> + Send
+        {
+            if self.pushed {
+                std::future::ready(Ok(mail_core::IdleWakeup::Disconnected))
+            } else {
+                self.pushed = true;
+                std::future::ready(Ok(mail_core::IdleWakeup::MailboxChanged))
+            }
+        }
+
+        fn noop(&mut self) -> impl std::future::Future<Output = Result<(), MailError>> + Send {
+            std::future::ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn actor_idle_pushes_new_mail_and_handles_uidvalidity_reset() {
+        let store = mail_store::AsyncMailStore::open_in_memory().await.unwrap();
+        let acc = AccountSummary {
+            id: AccountId::new("idle-acc").unwrap(),
+            display_name: "Idle".to_owned(),
+            email: EmailAddress::address_only("alice@example.com").unwrap(),
+            protocol: ProtocolKind::ImapSmtp,
+        };
+        let inbox = Folder {
+            path: FolderPath::new("INBOX").unwrap(),
+            name: "INBOX".to_owned(),
+            special_use: Some(SpecialUse::Inbox),
+            delimiter: Some('/'),
+            selectable: true,
+            unread_count: Some(0),
+            total_count: Some(0),
+        };
+        store.upsert_account(acc.clone()).await.unwrap();
+        store
+            .upsert_folder(acc.id.clone(), inbox.clone())
+            .await
+            .unwrap();
+
+        let new_msg = MessageDetail {
+            summary: MessageSummary {
+                folder: inbox.path.clone(),
+                uid: MessageUid::new(10).unwrap(),
+                message_id: Some(MessageId::new("<push-10@example.com>").unwrap()),
+                subject: "Realtime Push".to_owned(),
+                from: vec![EmailAddress::address_only("boss@example.com").unwrap()],
+                to: vec![acc.email.clone()],
+                date: None,
+                flags: vec![],
+                has_attachments: false,
+                size_bytes: 128,
+                preview: Some("ping".to_owned()),
+            },
+            cc: vec![],
+            in_reply_to: None,
+            references: vec![],
+            text_body: Some("ping".to_owned()),
+            html_body: None,
+            attachments: vec![],
+        };
+
+        let bus = EventBus::new(64);
+        let mut rx = bus.subscribe();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let tracker = tokio_util::task::TaskTracker::new();
+        let sync_calls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let backend = IdlePushBackend {
+            pushed: false,
+            sync_calls: std::sync::Arc::clone(&sync_calls),
+            uid_validity_reset_on_first: true,
+            new_msg,
+        };
+
+        let opts = ActorOptions {
+            idle_enabled: true,
+            idle_folder: inbox.path.clone(),
+            idle_timeout: std::time::Duration::from_secs(5),
+            initial_backoff: std::time::Duration::from_secs(60),
+            max_backoff: std::time::Duration::from_secs(60),
+        };
+        let _handle = spawn_account_actor_with_options(
+            acc.id.clone(),
+            backend,
+            store.clone(),
+            bus,
+            shutdown.clone(),
+            &tracker,
+            opts,
+        );
+
+        let mut saw_new_mail = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if let Ok(Ok(ev)) =
+                tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv()).await
+                && matches!(ev.event, Event::NewMail { ref summary, .. } if summary.subject == "Realtime Push")
+            {
+                saw_new_mail = true;
+                break;
+            }
+        }
+        assert!(saw_new_mail);
+        assert_eq!(sync_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let saved_cursor = store
+            .get_sync_cursor(acc.id.clone(), inbox.path.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved_cursor.uid_validity.get(), 222);
+        assert_eq!(saved_cursor.uid_next.get(), 11);
+
+        shutdown.cancel();
+        tracker.close();
+        tracker.wait().await;
     }
 }

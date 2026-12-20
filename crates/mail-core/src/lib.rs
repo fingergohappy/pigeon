@@ -11,8 +11,9 @@ pub use ids::{
     SecretValue, UidValidity,
 };
 pub use model::{
-    AccountSummary, AttachmentInput, AttachmentMeta, Folder, MessageDetail, MessageFlag,
-    MessageSummary, OutboxStatus, OutgoingMessage, ProtocolKind, SpecialUse, SyncCursor,
+    AccountSummary, AttachmentInput, AttachmentMeta, Folder, IdleWakeup, MessageDetail,
+    MessageFlag, MessageSummary, OutboxStatus, OutgoingMessage, ProtocolKind, SpecialUse,
+    SyncCursor, SyncReport,
 };
 pub use traits::{MailBackend, MailSender, SecretStore};
 
