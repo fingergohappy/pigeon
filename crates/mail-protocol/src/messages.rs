@@ -143,14 +143,20 @@ pub enum Request {
         /// 目标目录。
         to: FolderPath,
     },
-    /// 使用本地 `FTS5` 索引全文检索指定账号的邮件。
+    /// 搜索指定账号的邮件（默认查本地 `FTS5` 缓存；`remote = true` 时走远端服务端搜索）。
     SearchMessages {
         /// 目标账号。
         account: AccountId,
-        /// `FTS5` 查询表达式。
+        /// 查询表达式（远端 Gmail IMAP 支持 `X-GM-RAW` 语法）。
         query: String,
         /// 返回条数上限。
         limit: u32,
+        /// 为 `true` 时调用远端服务端搜索；为 `false` 时搜索本地 `FTS5` 缓存。
+        #[serde(default)]
+        remote: bool,
+        /// 远端搜索指定目录；省略时优先选用 `SpecialUse::All`（如 Gmail 所有邮件），否则回退 `INBOX`。
+        #[serde(default)]
+        folder: Option<FolderPath>,
     },
     /// 查询本地 Outbox 发信队列状态。
     ListOutbox {

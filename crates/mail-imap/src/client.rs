@@ -418,6 +418,33 @@ impl MailBackend for ImapBackend {
         }
         res
     }
+
+    async fn search_messages(
+        &mut self,
+        folder: &FolderPath,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>, MailError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Err(MailError::InvalidInput {
+                field: "query",
+                reason: "search query must not be empty".to_owned(),
+            });
+        }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let session = self.ensure_connected().await?;
+        let res = match session {
+            ImapSession::Tls(s) => search_messages_inner(s, folder, trimmed, limit).await,
+            ImapSession::Plain(s) => search_messages_inner(s, folder, trimmed, limit).await,
+        };
+        if res.is_err() {
+            self.reset_session();
+        }
+        res
+    }
 }
 
 /// 按认证模式执行 `LOGIN` 或 `AUTHENTICATE XOAUTH2`（同时复用在 TLS 与 Plain 流上）。
@@ -810,6 +837,90 @@ where
         IdleResponse::Timeout | IdleResponse::ManualInterrupt => IdleWakeup::Timeout,
     };
     Ok((session, wakeup))
+}
+
+/// 构造安全的 IMAP `UID SEARCH` 查询参数。
+///
+/// - 过滤 `\r`/`\n` 防止协议命令注入；
+/// - 服务器支持 `X-GM-EXT-1`（Gmail / Google Workspace）时优先生成 `X-GM-RAW`，直接使用 Gmail 网页搜索语法；
+/// - 含非 ASCII（如中文）时附加 `CHARSET UTF-8`，并在服务器宣告 `LITERAL+` / `LITERAL-` 时使用非同步字面量发送。
+#[must_use]
+pub fn build_imap_search_query(
+    query: &str,
+    has_x_gm_ext: bool,
+    has_non_sync_literal: bool,
+) -> String {
+    let cleaned = query.replace(['\r', '\n'], " ").trim().to_owned();
+    let escaped = cleaned.replace('\\', "\\\\").replace('"', "\\\"");
+    let key = if has_x_gm_ext { "X-GM-RAW" } else { "TEXT" };
+
+    if cleaned.is_ascii() {
+        return format!("{key} \"{escaped}\"");
+    }
+    if has_non_sync_literal && cleaned.len() <= 4096 {
+        return format!("CHARSET UTF-8 {key} {{{}+}}\r\n{cleaned}", cleaned.len());
+    }
+    format!("CHARSET UTF-8 {key} \"{escaped}\"")
+}
+
+/// 泛型实现远端服务端搜索（按 UID 倒序截取前 `limit` 封并仅拉取头部摘要）。
+async fn search_messages_inner<T>(
+    session: &mut Session<T>,
+    folder: &FolderPath,
+    query: &str,
+    limit: u32,
+) -> Result<Vec<MessageSummary>, MailError>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    let caps = session.capabilities().await.map_err(imap_err)?;
+    let has_x_gm_ext = caps.has_str("X-GM-EXT-1");
+    let has_non_sync_literal = caps.has_str("LITERAL+") || caps.has_str("LITERAL-");
+    let criteria = build_imap_search_query(query, has_x_gm_ext, has_non_sync_literal);
+
+    session.examine(folder.as_str()).await.map_err(imap_err)?;
+    let matched_uids = session.uid_search(&criteria).await.map_err(imap_err)?;
+    if matched_uids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut uids: Vec<u32> = matched_uids.into_iter().collect();
+    uids.sort_unstable_by(|a, b| b.cmp(a));
+    let take = usize::try_from(limit).unwrap_or(usize::MAX);
+    let page = &uids[..uids.len().min(take)];
+    let uid_set = page
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let fetches: Vec<Fetch> = session
+        .uid_fetch(&uid_set, "(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER])")
+        .await
+        .map_err(imap_err)?
+        .try_collect()
+        .await
+        .map_err(imap_err)?;
+
+    let mut summaries = Vec::with_capacity(fetches.len());
+    for fetch in fetches {
+        let Some(raw_uid) = fetch.uid else { continue };
+        let Ok(uid) = MessageUid::new(raw_uid) else {
+            continue;
+        };
+        let flags = fetch.flags().map(map_imap_flag).collect();
+        let size_bytes = u64::from(fetch.size.unwrap_or(0));
+        let header_bytes = fetch.header().unwrap_or(&[]);
+        match parse_header_summary(folder, uid, flags, size_bytes, header_bytes) {
+            Ok(summary) => summaries.push(summary),
+            Err(err) => {
+                debug!(folder = %folder, uid = %uid, error = %err, "skipping unparseable header");
+            }
+        }
+    }
+
+    summaries.sort_unstable_by_key(|s| std::cmp::Reverse(s.uid));
+    Ok(summaries)
 }
 
 /// 将 `async-imap` 错误统一包装为 [`MailError::ProtocolError`]。

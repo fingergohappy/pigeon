@@ -523,6 +523,16 @@ var = "PIGEON_TEST_UNUSED_VAR"
         fn noop(&mut self) -> impl std::future::Future<Output = Result<(), MailError>> + Send {
             std::future::ready(Ok(()))
         }
+
+        fn search_messages(
+            &mut self,
+            _folder: &FolderPath,
+            _query: &str,
+            _limit: u32,
+        ) -> impl std::future::Future<Output = Result<Vec<MessageSummary>, MailError>> + Send
+        {
+            std::future::ready(Ok(Vec::new()))
+        }
     }
 
     struct FlakyArchiveBackend {
@@ -631,6 +641,16 @@ var = "PIGEON_TEST_UNUSED_VAR"
 
         fn noop(&mut self) -> impl std::future::Future<Output = Result<(), MailError>> + Send {
             std::future::ready(Ok(()))
+        }
+
+        fn search_messages(
+            &mut self,
+            _folder: &FolderPath,
+            _query: &str,
+            _limit: u32,
+        ) -> impl std::future::Future<Output = Result<Vec<MessageSummary>, MailError>> + Send
+        {
+            std::future::ready(Ok(Vec::new()))
         }
     }
 
@@ -1046,6 +1066,16 @@ var = "PIGEON_TEST_UNUSED_VAR"
         fn noop(&mut self) -> impl std::future::Future<Output = Result<(), MailError>> + Send {
             std::future::ready(Ok(()))
         }
+
+        fn search_messages(
+            &mut self,
+            _folder: &FolderPath,
+            _query: &str,
+            _limit: u32,
+        ) -> impl std::future::Future<Output = Result<Vec<MessageSummary>, MailError>> + Send
+        {
+            std::future::ready(Ok(Vec::new()))
+        }
     }
 
     #[tokio::test]
@@ -1249,6 +1279,8 @@ var = "PIGEON_TEST_UNUSED_VAR"
                 account: acc.id.clone(),
                 query: "FTS5".to_owned(),
                 limit: 10,
+                remote: false,
+                folder: None,
             },
         )
         .await;

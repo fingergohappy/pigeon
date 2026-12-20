@@ -374,6 +374,50 @@ impl MailBackend for GraphBackend {
         let _ = self.access_token().await?;
         Ok(())
     }
+
+    async fn search_messages(
+        &mut self,
+        folder: &FolderPath,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>, MailError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Err(MailError::InvalidInput {
+                field: "query",
+                reason: "search query must not be empty".to_owned(),
+            });
+        }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let token = self.access_token().await?;
+        let escaped = trimmed.replace('\\', "\\\\").replace('"', "\\\"");
+        let search_expr = format!("\"{escaped}\"");
+        let url = format!("{}/me/messages", self.config.api_base);
+        let resp = self
+            .http
+            .get(url)
+            .bearer_auth(token.expose())
+            .header("ConsistencyLevel", "eventual")
+            .query(&[("$search", search_expr), ("$top", limit.to_string())])
+            .send()
+            .await
+            .map_err(conn_err)?;
+        if !resp.status().is_success() {
+            return Err(http_err("search messages", resp.status()));
+        }
+        let body: MessagesResponse = resp.json().await.map_err(proto_err)?;
+        let mut summaries = Vec::with_capacity(body.value.len());
+        for item in &body.value {
+            let Some(remote_id) = item.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let uid = self.id_map.uid_for_remote_id(remote_id);
+            summaries.push(parse_graph_summary(folder, uid, item));
+        }
+        Ok(summaries)
+    }
 }
 
 impl MailSender for GraphBackend {
@@ -657,7 +701,9 @@ mod tests {
                         })
                         .to_string(),
                     )
-                } else if line.starts_with("GET /me/mailFolders/inbox/messages") {
+                } else if line.starts_with("GET /me/mailFolders/inbox/messages")
+                    || line.starts_with("GET /me/messages?")
+                {
                     (
                         "200 OK",
                         json!({
@@ -772,6 +818,10 @@ mod tests {
 
         let report = backend.sync_folder(&inbox, None).await.unwrap();
         assert_eq!(report.new_messages.len(), 1);
+
+        let hits = backend.search_messages(&inbox, "Graph", 10).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].subject, "Graph Hello");
 
         let sent_raw = MailSender::send(&backend, &out_msg).await.unwrap();
         assert_ne!(sent_raw, [] as [u8; 0]);

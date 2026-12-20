@@ -119,6 +119,7 @@
 | **M5 实时推送与断线自愈** | ✅ `m5` | `IMAP IDLE` 接通 `EventBus`（`watch --json` 推送真实新邮件）+ 心跳 `NOOP` 防半开假死 + 指数退避重连与 `UIDVALIDITY` 游标对账 | 复杂 `tokio::select!` 状态机、`Option::take()` 所有权流转、指数退避 | `backoff.rs` → `actor.rs` → `mail-imap/src/client.rs` |
 | **M6 OAuth2 / 多协议与 Linux 发布** | ✅ `m6` | Google / Microsoft OAuth2（`XOAUTH2` + `refresh_token` 自动续期 + 无头 `pigeon auth authorize`）+ 原生 `mail-gmail` (REST API) + `mail-jmap` + `deploy/pigeon.service` + Release LTO 优化 | `OAuth2` PKCE 续期、`reqwest` + `ring`、零成本多后端抽象、`systemd` 安全加固 | `mail-oauth/src/client.rs` → `mail-gmail/src/lib.rs` → `mail-jmap/src/lib.rs` → `deploy/pigeon.service` |
 | **M7 全能力补齐与生产加固** | ✅ `m7` | 动态 `AccessTokenProvider`（IMAP/SMTP `XOAUTH2` 自动续期）、IMAP Modified `UTF-7` 中文目录解码、`mail-gmail` 确定性 ID 映射与增量同步、完整 `mail-jmap` 收发、原生 `mail-graph`（Microsoft Graph API）、CLI `search` / `outbox` | 对象安全异步 Trait、RFC 3501 `UTF-7`、SHA-256 确定性映射、Mock HTTP 集成测试 | `mail-core/src/traits.rs` → `mail-imap/src/utf7.rs` → `mail-jmap/src/lib.rs` → `mail-graph/src/lib.rs` |
+| **M8 全邮箱远程搜索与中文分词** | ✅ `m8` | 全协议远程搜索（IMAP `UID SEARCH` / Gmail `X-GM-RAW` / Gmail API / `JMAP` / `Graph`）、SQLite `FTS5` 升级 `trigram` + 1–2 字 `LIKE` 兜底、可选 `sync_on_start = false` 零启动缓存开关 | SQLite v2 迁移重建索引、IMAP `X-GM-RAW` / `LITERAL+`、`All Mail` 自动发现 | `mail-store/src/migrations.rs` → `mail-imap/src/client.rs` → `mail-daemon/src/actor.rs` |
 
 ---
 
@@ -186,6 +187,8 @@ email = { name = "Alice", address = "alice@example.com" }
 host = "imap.example.com"
 port = 993
 tls = true
+# 设为 false 可关闭启动同步缓存，仅按需使用 `search --remote`
+# sync_on_start = false
 
 # 支持三种无头 Linux 友好来源：env / file (强制 0600) / command (不经 shell)
 [accounts.secret]
@@ -203,6 +206,7 @@ cargo run --bin pigeon -- --json read --account work --folder INBOX 1
 cargo run --bin pigeon -- --json draft --account work --to bob@example.com --subject "Hello" --body "Draft body"
 cargo run --bin pigeon -- --json move --account work --from INBOX --to Archive 1
 cargo run --bin pigeon -- --json search --account work "Rust" --limit 20
+cargo run --bin pigeon -- --json search --account gmail --remote "from:thunes after:2026/01/01" --limit 10
 cargo run --bin pigeon -- --json outbox --pending-only
 ```
 

@@ -8,7 +8,7 @@ use mail_core::MailError;
 use rusqlite::Connection;
 
 /// 当前代码期望的最新 Schema 版本号。
-pub const LATEST_SCHEMA_VERSION: u32 = 1;
+pub const LATEST_SCHEMA_VERSION: u32 = 2;
 
 /// V1 初始 Schema：账号、目录、同步游标、邮件缓存、FTS5 全文索引、Outbox 幂等队列。
 const SCHEMA_V1: &str = r"
@@ -125,8 +125,45 @@ CREATE TABLE outbox (
 CREATE INDEX idx_outbox_state ON outbox(state, id);
 ";
 
+/// V2 迁移：将 `messages_fts` 切换为 `trigram` 分词器以原生支持任意中文子串检索，并重建已有索引。
+const SCHEMA_V2: &str = r"
+DROP TRIGGER IF EXISTS messages_ai;
+DROP TRIGGER IF EXISTS messages_ad;
+DROP TRIGGER IF EXISTS messages_au;
+DROP TABLE IF EXISTS messages_fts;
+
+CREATE VIRTUAL TABLE messages_fts USING fts5(
+    subject,
+    from_json,
+    to_json,
+    text_body,
+    content='messages',
+    content_rowid='id',
+    tokenize='trigram'
+);
+
+CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts(rowid, subject, from_json, to_json, text_body)
+    VALUES (new.id, new.subject, new.from_json, new.to_json, COALESCE(new.text_body, ''));
+END;
+
+CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, subject, from_json, to_json, text_body)
+    VALUES ('delete', old.id, old.subject, old.from_json, old.to_json, COALESCE(old.text_body, ''));
+END;
+
+CREATE TRIGGER messages_au AFTER UPDATE ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, subject, from_json, to_json, text_body)
+    VALUES ('delete', old.id, old.subject, old.from_json, old.to_json, COALESCE(old.text_body, ''));
+    INSERT INTO messages_fts(rowid, subject, from_json, to_json, text_body)
+    VALUES (new.id, new.subject, new.from_json, new.to_json, COALESCE(new.text_body, ''));
+END;
+
+INSERT INTO messages_fts(messages_fts) VALUES('rebuild');
+";
+
 /// 迁移清单：元组为 `(目标版本号, 对应 DDL SQL)`，必须按版本号严格递增。
-const MIGRATIONS: &[(u32, &str)] = &[(1, SCHEMA_V1)];
+const MIGRATIONS: &[(u32, &str)] = &[(1, SCHEMA_V1), (2, SCHEMA_V2)];
 
 /// 检查当前数据库 `user_version` 并顺序执行所有尚未应用的迁移。
 ///

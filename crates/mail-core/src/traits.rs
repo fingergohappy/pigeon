@@ -81,6 +81,14 @@ pub trait MailBackend: Send {
 
     /// 发送轻量心跳（如 IMAP `NOOP`）以主动探测 TCP 半开假死连接。
     fn noop(&mut self) -> impl Future<Output = Result<(), MailError>> + Send;
+
+    /// 在远端邮箱执行服务端搜索（如 IMAP `UID SEARCH` / Gmail `X-GM-RAW` / `JMAP` / `Graph`）。
+    fn search_messages(
+        &mut self,
+        folder: &FolderPath,
+        query: &str,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<MessageSummary>, MailError>> + Send;
 }
 
 /// 邮件外发传输层统一异步抽象（SMTP / Gmail API / JMAP）。

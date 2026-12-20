@@ -190,16 +190,22 @@ pub enum ClientCommand {
         #[arg(long)]
         save_to: Option<String>,
     },
-    /// 使用本地 `FTS5` 索引全文检索已缓存的邮件。
+    /// 搜索邮件（默认查本地 `FTS5` 缓存；加 `--remote` 走远端全邮箱搜索，Gmail 支持 `X-GM-RAW`）。
     Search {
         /// 目标账号 ID。
         #[arg(long)]
         account: String,
-        /// `FTS5` 搜索关键词或表达式。
+        /// 搜索关键词或查询表达式。
         query: String,
         /// 返回条数上限。
         #[arg(long, default_value_t = 20)]
         limit: u32,
+        /// 走远端服务端搜索（支持全邮箱历史及 Gmail `X-GM-RAW` 语法）。
+        #[arg(long)]
+        remote: bool,
+        /// 可选限定远端搜索目录（省略时自动优先搜索 `All Mail`，否则回退 `INBOX`）。
+        #[arg(long)]
+        folder: Option<String>,
     },
     /// 查看本地 Outbox 发信队列状态。
     Outbox {
@@ -389,11 +395,15 @@ pub async fn execute(socket_path: PathBuf, json: bool, cmd: ClientCommand) -> Re
             account,
             query,
             limit,
+            remote,
+            folder,
         } => {
             let req = Request::SearchMessages {
                 account: AccountId::new(account)?,
                 query,
                 limit,
+                remote,
+                folder: folder.map(FolderPath::new).transpose()?,
             };
             print_response(&client.request(req).await?, json)
         }

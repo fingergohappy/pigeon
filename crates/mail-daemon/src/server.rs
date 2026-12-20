@@ -187,7 +187,7 @@ async fn start_account_backend(
 ) -> Result<(), MailError> {
     let actor_opts = ActorOptions {
         idle_enabled: true,
-        initial_sync: true,
+        initial_sync: acc.sync_on_start,
         ..ActorOptions::default()
     };
     match acc.protocol {
@@ -879,11 +879,29 @@ async fn dispatch_request(req_id: u64, request: Request, state: &ServerState) ->
             account,
             query,
             limit,
-        } => state
-            .store
-            .search_messages(account, query, limit)
-            .await
-            .map(Response::Messages),
+            remote,
+            folder,
+        } => {
+            if remote {
+                let actor = state
+                    .actors
+                    .get(&account)
+                    .ok_or(MailError::AccountNotFound(account));
+                match actor {
+                    Ok(handle) => handle
+                        .search_messages(folder, query, limit)
+                        .await
+                        .map(Response::Messages),
+                    Err(err) => Err(err),
+                }
+            } else {
+                state
+                    .store
+                    .search_messages(account, query, limit)
+                    .await
+                    .map(Response::Messages)
+            }
+        }
         Request::ListOutbox {
             pending_only,
             limit,

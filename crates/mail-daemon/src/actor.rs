@@ -89,6 +89,12 @@ enum ActorCommand {
         raw_rfc5322: Vec<u8>,
         reply: oneshot::Sender<Result<(FolderPath, MessageUid), MailError>>,
     },
+    SearchMessages {
+        folder: Option<FolderPath>,
+        query: String,
+        limit: u32,
+        reply: oneshot::Sender<Result<Vec<MessageSummary>, MailError>>,
+    },
 }
 
 /// 可低成本克隆的账号 Actor 客户端句柄。
@@ -187,6 +193,24 @@ impl AccountHandle {
         self.send_cmd(ActorCommand::AppendSent {
             folder,
             raw_rfc5322,
+            reply,
+        })
+        .await?;
+        self.recv_reply(rx).await
+    }
+
+    /// 请求远端服务端执行搜索（未指定目录时优先搜索 `SpecialUse::All`，否则回退 `INBOX`）。
+    pub async fn search_messages(
+        &self,
+        folder: Option<FolderPath>,
+        query: String,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>, MailError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(ActorCommand::SearchMessages {
+            folder,
+            query,
+            limit,
             reply,
         })
         .await?;
@@ -645,7 +669,47 @@ async fn execute_command<B: MailBackend>(
             let _ = reply.send(res);
             err
         }
+        ActorCommand::SearchMessages {
+            folder,
+            query,
+            limit,
+            reply,
+        } => {
+            let target = resolve_search_folder(account_id, backend, store, folder).await;
+            let res = backend.search_messages(&target, &query, limit).await;
+            let err = res.as_ref().err().map(ToString::to_string);
+            let _ = reply.send(res);
+            err
+        }
     }
+}
+
+/// 解析远端搜索目标目录：显式指定优先，否则优先选择 `SpecialUse::All`（覆盖整个邮箱历史），最终回退 `INBOX`。
+async fn resolve_search_folder<B: MailBackend>(
+    account_id: &AccountId,
+    backend: &mut B,
+    store: &AsyncMailStore,
+    explicit: Option<FolderPath>,
+) -> FolderPath {
+    if let Some(folder) = explicit {
+        return folder;
+    }
+    let cached = store
+        .list_folders(account_id.clone())
+        .await
+        .unwrap_or_default();
+    let folders = if cached.is_empty() {
+        backend.list_folders().await.unwrap_or_default()
+    } else {
+        cached
+    };
+    if let Some(all) = folders
+        .iter()
+        .find(|f| f.selectable && f.special_use == Some(SpecialUse::All))
+    {
+        return all.path.clone();
+    }
+    FolderPath::new("INBOX").unwrap_or_else(|_| unreachable!())
 }
 
 /// 原子更新 `watch` 状态快照，并在状态变化时向 `EventBus` 广播 `AccountStateChanged`。

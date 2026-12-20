@@ -450,6 +450,53 @@ impl MailBackend for GmailBackend {
         let _ = self.access_token().await?;
         Ok(())
     }
+
+    async fn search_messages(
+        &mut self,
+        folder: &FolderPath,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>, MailError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Err(MailError::InvalidInput {
+                field: "query",
+                reason: "search query must not be empty".to_owned(),
+            });
+        }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let token = self.access_token().await?;
+        let url = format!("{}/users/me/messages", self.config.api_base);
+        let mut params = vec![("q", trimmed.to_owned()), ("maxResults", limit.to_string())];
+        if !folder.as_str().eq_ignore_ascii_case("ALL") {
+            params.push(("labelIds", folder.as_str().to_owned()));
+        }
+        let resp = self
+            .http
+            .get(url)
+            .bearer_auth(token.expose())
+            .query(&params)
+            .send()
+            .await
+            .map_err(conn_err)?;
+        if !resp.status().is_success() {
+            return Err(http_err("search messages", resp.status()));
+        }
+        let list: MessagesListResponse = resp.json().await.map_err(proto_err)?;
+        let mut summaries = Vec::new();
+        for item in list.messages {
+            let uid = self.id_map.uid_for_remote_id(&item.id);
+            if let Ok(detail) = self
+                .fetch_raw_detail(&token, folder, &item.id, uid, Vec::new())
+                .await
+            {
+                summaries.push(detail.summary);
+            }
+        }
+        Ok(summaries)
+    }
 }
 
 impl MailSender for GmailBackend {
@@ -714,6 +761,13 @@ mod tests {
 
         let report = backend.sync_folder(&inbox, None).await.unwrap();
         assert_eq!(report.new_messages.len(), 1);
+
+        let search_hits = backend
+            .search_messages(&FolderPath::new("ALL").unwrap(), "from:bob", 10)
+            .await
+            .unwrap();
+        assert_eq!(search_hits.len(), 1);
+        assert_eq!(search_hits[0].subject, "Hello Remote");
 
         let sent_raw = MailSender::send(&backend, &out_msg).await.unwrap();
         assert_ne!(sent_raw, [] as [u8; 0]);

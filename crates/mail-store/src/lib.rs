@@ -234,6 +234,22 @@ mod tests {
             store.search_messages(&acc.id, "   ", 10),
             Err(MailError::InvalidInput { .. })
         ));
+
+        // 5. 中文 2 字符（LIKE 兜底）与 3+ 字符（trigram FTS5）子串检索
+        store
+            .upsert_message(
+                &acc.id,
+                &sample_message(3, "安全提醒", "已创建用于登录您账号的应用专用密码"),
+            )
+            .unwrap();
+        assert_eq!(store.search_messages(&acc.id, "提醒", 10).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .search_messages(&acc.id, "专用密码", 10)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

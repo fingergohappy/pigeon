@@ -390,6 +390,37 @@ impl MailStore {
             });
         }
 
+        if trimmed.chars().count() < 3 {
+            // FTS5 `trigram` 仅索引 >=3 字符片段；1~2 字符短词（如中文“提醒”、“密码”）走转义 LIKE 兜底。
+            let escaped = trimmed
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let pattern = format!("%{escaped}%");
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT folder_path, uid, message_id, subject, from_json, to_json,
+                            date_rfc3339, flags_json, has_attachments, size_bytes, preview
+                     FROM messages
+                     WHERE account_id = ?1
+                       AND (subject LIKE ?2 ESCAPE '\\'
+                            OR from_json LIKE ?2 ESCAPE '\\'
+                            OR to_json LIKE ?2 ESCAPE '\\'
+                            OR COALESCE(text_body, '') LIKE ?2 ESCAPE '\\')
+                     ORDER BY uid DESC
+                     LIMIT ?3",
+                )
+                .map_err(|err| storage_err("prepare short search_messages", err))?;
+            let rows = stmt
+                .query_map(
+                    params![account_id.as_str(), pattern, i64::from(limit)],
+                    row_to_message_summary,
+                )
+                .map_err(|err| storage_err("short search_messages", err))?;
+            return collect_decoded_rows(rows, "short search_messages");
+        }
+
         let mut stmt = self
             .conn
             .prepare(

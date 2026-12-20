@@ -57,6 +57,9 @@ pub struct AccountConfig {
     pub smtp: Option<SmtpAccountConfig>,
     /// 可选 JMAP 服务参数（`protocol = "jmap"` 时使用）。
     pub jmap: Option<JmapAccountConfig>,
+    /// 启动 Daemon 时是否自动拉取目录与收件箱最近邮件写入本地缓存（设为 `false` 可实现零启动缓存纯远程搜索）。
+    #[serde(default = "default_true")]
+    pub sync_on_start: bool,
     /// 跨平台凭证来源描述（无明文密码）。
     pub secret: SecretSourceConfig,
 }

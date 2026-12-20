@@ -7,7 +7,7 @@ pub mod parser;
 pub mod special_use;
 pub mod utf7;
 
-pub use client::{ImapAuth, ImapBackend};
+pub use client::{ImapAuth, ImapBackend, build_imap_search_query};
 pub use config::{ImapConfig, ImapSecurity};
 pub use draft::build_raw_draft;
 pub use parser::{map_imap_flag, parse_header_summary, parse_raw_message};
@@ -197,6 +197,27 @@ mod tests {
             parse_header_summary(&folder, uid, vec![], 100, mix_hdr)
                 .unwrap()
                 .has_attachments
+        );
+    }
+
+    #[test]
+    fn builds_safe_imap_and_gmail_x_gm_raw_search_queries() {
+        assert_eq!(
+            build_imap_search_query("from:thunes", true, true),
+            "X-GM-RAW \"from:thunes\""
+        );
+        assert_eq!(
+            build_imap_search_query("say \"hi\"\r\nfoo", false, false),
+            "TEXT \"say \\\"hi\\\"  foo\""
+        );
+        let cjk = "安全提醒";
+        assert_eq!(
+            build_imap_search_query(cjk, true, true),
+            format!("CHARSET UTF-8 X-GM-RAW {{{}+}}\r\n{cjk}", cjk.len())
+        );
+        assert_eq!(
+            build_imap_search_query(cjk, false, false),
+            "CHARSET UTF-8 TEXT \"安全提醒\""
         );
     }
 }

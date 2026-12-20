@@ -497,6 +497,76 @@ impl MailBackend for JmapBackend {
         let _ = self.ensure_session().await?;
         Ok(())
     }
+
+    async fn search_messages(
+        &mut self,
+        folder: &FolderPath,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>, MailError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Err(MailError::InvalidInput {
+                field: "query",
+                reason: "search query must not be empty".to_owned(),
+            });
+        }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let (_api_url, account_id) = self.ensure_session().await?;
+        let mut filter = json!({ "text": trimmed });
+        if !folder.as_str().is_empty() && !folder.as_str().eq_ignore_ascii_case("ALL") {
+            filter["inMailbox"] = json!(folder.as_str());
+        }
+        let resp = self
+            .call_api(json!([
+                [
+                    "Email/query",
+                    {
+                        "accountId": account_id,
+                        "filter": filter,
+                        "sort": [{ "property": "receivedAt", "isAscending": false }],
+                        "limit": limit
+                    },
+                    "q0"
+                ],
+                [
+                    "Email/get",
+                    {
+                        "accountId": account_id,
+                        "#ids": {
+                            "resultOf": "q0",
+                            "name": "Email/query",
+                            "path": "/ids"
+                        },
+                        "properties": [
+                            "id", "subject", "from", "to", "receivedAt",
+                            "keywords", "hasAttachment", "size", "preview", "messageId"
+                        ]
+                    },
+                    "g0"
+                ]
+            ]))
+            .await?;
+
+        let list = resp
+            .pointer("/methodResponses/1/1/list")
+            .or_else(|| resp.pointer("/methodResponses/0/1/list"))
+            .and_then(Value::as_array);
+        let Some(items) = list else {
+            return Ok(Vec::new());
+        };
+        let mut summaries = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(remote_id) = item.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let uid = self.id_map.uid_for_remote_id(remote_id);
+            summaries.push(parse_jmap_summary(folder, uid, item));
+        }
+        Ok(summaries)
+    }
 }
 
 impl MailSender for JmapBackend {
@@ -1039,6 +1109,13 @@ mod tests {
 
         let report = backend.sync_folder(&inbox, None).await.unwrap();
         assert_eq!(report.new_messages.len(), 1);
+
+        let hits = backend
+            .search_messages(&inbox, "Welcome", 10)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].subject, "JMAP Welcome");
 
         let sent_raw = MailSender::send(&backend, &out_msg).await.unwrap();
         assert_ne!(sent_raw, [] as [u8; 0]);
