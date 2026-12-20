@@ -17,9 +17,10 @@
 
 ## 核心功能需求
 
-1. **主流协议全支持**
-   - 一期优先 **IMAP + SMTP**（覆盖绝大多数邮箱，支持 App Password 起步）；
-   - 架构原生兼容 **JMAP (RFC 8620/8621)**、Gmail API / Microsoft Graph 及 OAuth2（不返工）。
+1. **主流协议与认证方式全支持**
+   - **App Password / 授权码 + IMAP/SMTP**（Gmail、QQ、163、Fastmail、自建邮局，M3 已通 IMAP、M4 接通 SMTP）；
+   - **OAuth2（`XOAUTH2` SASL + `refresh_token` 后台自动续期）**：完整支持 Google（Gmail / Workspace）与 Microsoft（Outlook / Hotmail / Microsoft 365），并适配无头 Linux 的授权引导与 Token 持久化；
+   - **原生 API 后端**：架构基于 `MailBackend` 抽象，原生兼容 **JMAP (RFC 8620/8621)**、**Gmail REST API** 与 **Microsoft Graph API**（不返工）。
 2. **标准草稿**
    - 遵循 **RFC 6154 (`SPECIAL-USE`)** 自动发现 `\Drafts` 目录；
    - IMAP `APPEND` 阶段原位写入 `\Draft \Seen` 标记，确保 Apple Mail / Outlook / Gmail 打开即可编辑；支持非交互附件构造。
@@ -84,10 +85,11 @@
 2. **Outbox 事务状态机（根治双写一致性与防重发）**
    - 每次 `send` / 群发强制携带 `idempotency_key`，状态落盘：`Queued → Sending → Sent → ArchivedInSent`（或 `Failed`）；
    - 即使 SMTP 成功而保存 `Sent` 目录失败，后台重试也只补写远端目录，**绝不重复触发 SMTP 发信**；天然支撑群发限速与断点续发。
-3. **跨平台凭证隔离（适配无头 Linux）**
-   - 密码与 OAuth2 Token 全部隔离在 Daemon 的 `SecretStore` 抽象内，CLI 与 AI Agent 进程永不直接接触敏感凭证；
+3. **跨平台凭证与 OAuth2 Token 隔离（适配无头 Linux）**
+   - 密码、App Password 与 OAuth2 `access_token` / `refresh_token` 全部隔离在 Daemon 的 `SecretStore` 抽象内，CLI 与 AI Agent 进程永不直接接触敏感凭证；
    - 桌面环境（macOS / Linux Desktop）：支持 OS Keyring；
-   - 无头 Linux 服务器（无 DBus / Keyring）：支持 `0600` 受限凭证文件、环境变量与外部命令（`password_cmd`，如 `systemd-creds` / `pass`）。
+   - 无头 Linux 服务器（无 DBus / Keyring）：支持 `0600` 受限凭证文件、环境变量与外部命令（`command`，如 `systemd-creds` / `pass`）；
+   - OAuth2 场景由 Daemon 在 `access_token` 过期前后台静默刷新并安全回写，支持 Device Code / 手动回调等无头授权引导。
 4. **已拍板：单二进制双子命令**
    - 统一编译为单一二进制 `pigeon`，通过子命令区分运行形态：`pigeon daemon` 启动常驻引擎，`pigeon <cmd>` 作为极薄 CLI 客户端连接 Daemon；
    - `mail-cli` 与 `mail-daemon` 均保持为独立 library crate，由 `crates/pigeon` 负责入口串联，确保编译期隔离与零耦合。
@@ -110,9 +112,9 @@
 | **M1 常驻通讯** | ✅ `m1` | `mail-daemon` + `mail-cli` + 单二进制 `pigeon`（`ping`/`status`/`watch`/`shutdown`）+ 优雅退出 | `tokio`、`select!`、`Arc`、`broadcast`、`CancellationToken`、`Drop` RAII、`clap` | `pigeon/src/main.rs` → `commands.rs` → `client.rs` → `event_bus.rs` → `server.rs` |
 | **M2 本地存储与全文检索** | ✅ `m2` | `mail-store`：SQLite WAL + FTS5 全文搜索 + Schema 迁移 + 同步游标与 Outbox 状态表 + 接入 Daemon | `rusqlite` 事务、**异步 Tokio 桥接同步 SQLite（专用线程 + `mpsc`/`oneshot`）** | `migrations.rs` → `outbox.rs` → `store.rs` → `async_store.rs` |
 | **M3 账号配置与 IMAP 收信** | ✅ `m3` | TOML 配置 + 跨平台 `SecretStore`（`env` / `0600` 文件 / `command`）+ `AccountActor` + `mail-imap`（RFC 6154、目录/列表/正文、移动、原位 `\Draft \Seen` 草稿）+ CLI 全命令 | Actor 并发模型（`mpsc` + `oneshot` + `watch`）、`&mut self` 无锁独占连接、`rustls`、`mail-parser` MIME 解析 | `accounts_config.rs` → `secret_store.rs` → `actor.rs` → `mail-imap/src/draft.rs` → `mail-imap/src/client.rs` |
-| **M4 SMTP 发信与幂等队列** | ⬜ `m4` | `mail-smtp`（`lettre` MIME/附件/线程头 `In-Reply-To`/`References`）+ Outbox Worker 幂等执行 + `--save-to` + 群发限速断点续发 | 后台 Worker 调度、幂等状态机流转、退避重试 | 待 M4 完成后补齐 |
+| **M4 SMTP 发信与幂等队列** | ⬜ `m4` | `mail-smtp`（`lettre` 隐式 TLS `465` / STARTTLS `587`、MIME/附件、线程头 `In-Reply-To`/`References`）+ Outbox Worker 幂等执行 + `--save-to` + 群发限速断点续发 + CLI `send`/`reply`/`bulk-send` | 后台 Worker 调度、幂等状态机流转、退避重试 | 待 M4 完成后补齐 |
 | **M5 实时推送与断线自愈** | ⬜ `m5` | `IMAP IDLE` 接通 `EventBus`（`watch --json` 推送真实新邮件）+ 心跳防半开假死 + 断线重连与 `UIDVALIDITY`/`CONDSTORE` 对账 | 复杂 `tokio::select!` 状态机、长连接自愈 | 待 M5 完成后补齐 |
-| **M6 多协议扩展与 Linux 发布** | ⬜ `m6` | JMAP / OAuth2（Gmail & Outlook）+ `systemd` unit 部署示例 + Release LTO 优化与 Linux 交叉编译发布 | 零成本多后端抽象（`MailBackend`）、打包优化 | 待 M6 完成后补齐 |
+| **M6 OAuth2 / 多协议与 Linux 发布** | ⬜ `m6` | Google / Microsoft OAuth2（`XOAUTH2` + `refresh_token` 自动续期 + 无头授权引导 CLI）+ JMAP / Gmail REST API / Microsoft Graph API 后端 + `systemd` unit 部署示例 + Release LTO 优化与 Linux 交叉编译发布 | OAuth2 续期状态机、零成本多后端抽象（`MailBackend`）、打包优化 | 待 M6 完成后补齐 |
 
 ---
 
