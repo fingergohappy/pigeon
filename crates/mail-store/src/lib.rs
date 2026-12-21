@@ -404,4 +404,68 @@ mod tests {
             assert_eq!(m.text_body.as_deref(), Some(format!("Body {uid}").as_str()));
         }
     }
+
+    #[test]
+    fn upsert_summaries_preserves_body_and_fallback_reuses_cross_folder() {
+        let store = MailStore::open_in_memory().unwrap();
+        let acc = sample_account("work");
+        store.upsert_account(&acc).unwrap();
+        let inbox = FolderPath::new("INBOX").unwrap();
+        let all_mail = FolderPath::new("[Gmail]/All Mail").unwrap();
+        store
+            .upsert_folder(&acc.id, &sample_folder("INBOX", Some(SpecialUse::Inbox)))
+            .unwrap();
+
+        let shared_mid = MessageId::new("<shared-1@example.com>").unwrap();
+        let mut inbox_msg = sample_message(10, "Original Subject", "Cached inbox body");
+        inbox_msg.summary.message_id = Some(shared_mid.clone());
+        inbox_msg.html_body = Some("<p>Cached inbox html</p>".to_owned());
+        inbox_msg.cc = vec![EmailAddress::address_only("cc@example.com").unwrap()];
+        store.upsert_message(&acc.id, &inbox_msg).unwrap();
+
+        // 对 INBOX 再次写入摘要不应覆盖已有正文或抄送头
+        let mut updated_inbox_summary = inbox_msg.summary.clone();
+        updated_inbox_summary.flags = vec![MessageFlag::Seen, MessageFlag::Flagged];
+        updated_inbox_summary.preview = None;
+        store
+            .upsert_message_summaries(&acc.id, &[updated_inbox_summary])
+            .unwrap();
+
+        let reloaded_inbox = store
+            .get_message(&acc.id, &inbox, MessageUid::new(10).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reloaded_inbox.text_body.as_deref(),
+            Some("Cached inbox body")
+        );
+        assert_eq!(
+            reloaded_inbox.html_body.as_deref(),
+            Some("<p>Cached inbox html</p>")
+        );
+        assert_eq!(reloaded_inbox.cc.len(), 1);
+        assert!(reloaded_inbox.summary.flags.contains(&MessageFlag::Flagged));
+
+        // 写入 `[Gmail]/All Mail` 摘要（目录尚未显式 upsert，且无正文），应能通过 message_id 复用 INBOX 正文
+        let mut all_mail_summary = inbox_msg.summary.clone();
+        all_mail_summary.folder = all_mail.clone();
+        all_mail_summary.uid = MessageUid::new(9001).unwrap();
+        all_mail_summary.preview = None;
+        store
+            .upsert_message_summaries(&acc.id, &[all_mail_summary])
+            .unwrap();
+
+        let fallback = store
+            .get_message_with_body_fallback(&acc.id, &all_mail, MessageUid::new(9001).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(fallback.summary.folder, all_mail);
+        assert_eq!(fallback.summary.uid, MessageUid::new(9001).unwrap());
+        assert_eq!(fallback.text_body.as_deref(), Some("Cached inbox body"));
+        assert_eq!(
+            fallback.html_body.as_deref(),
+            Some("<p>Cached inbox html</p>")
+        );
+        assert_eq!(fallback.cc.len(), 1);
+    }
 }

@@ -8,7 +8,7 @@ use mail_core::MailError;
 use rusqlite::Connection;
 
 /// 当前代码期望的最新 Schema 版本号。
-pub const LATEST_SCHEMA_VERSION: u32 = 2;
+pub const LATEST_SCHEMA_VERSION: u32 = 3;
 
 /// V1 初始 Schema：账号、目录、同步游标、邮件缓存、FTS5 全文索引、Outbox 幂等队列。
 const SCHEMA_V1: &str = r"
@@ -162,8 +162,13 @@ END;
 INSERT INTO messages_fts(messages_fts) VALUES('rebuild');
 ";
 
+/// V3 迁移：为 `(account_id, message_id)` 建立索引，支持跨文件夹（如 `INBOX` ↔ `[Gmail]/All Mail`）复用正文缓存。
+const SCHEMA_V3: &str = r"
+CREATE INDEX IF NOT EXISTS idx_messages_account_message_id ON messages(account_id, message_id);
+";
+
 /// 迁移清单：元组为 `(目标版本号, 对应 DDL SQL)`，必须按版本号严格递增。
-const MIGRATIONS: &[(u32, &str)] = &[(1, SCHEMA_V1), (2, SCHEMA_V2)];
+const MIGRATIONS: &[(u32, &str)] = &[(1, SCHEMA_V1), (2, SCHEMA_V2), (3, SCHEMA_V3)];
 
 /// 检查当前数据库 `user_version` 并顺序执行所有尚未应用的迁移。
 ///

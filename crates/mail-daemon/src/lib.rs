@@ -1144,6 +1144,7 @@ var = "PIGEON_TEST_UNUSED_VAR"
             initial_sync: false,
             idle_folder: inbox.path.clone(),
             idle_timeout: std::time::Duration::from_secs(5),
+            idle_grace: std::time::Duration::ZERO,
             initial_backoff: std::time::Duration::from_secs(60),
             max_backoff: std::time::Duration::from_secs(60),
         };
@@ -2139,6 +2140,268 @@ var = "PW"
             .unwrap();
         assert!(updated.summary.flags.contains(&MessageFlag::Seen));
         assert!(updated.summary.flags.contains(&MessageFlag::Flagged));
+
+        handle.shutdown();
+        handle.wait().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn read_message_reuses_cross_folder_cached_body_after_list_messages() {
+        use mail_core::{MailBackend, MessageId};
+        use std::collections::HashMap;
+        use std::future::Future;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct AllMailListBackend {
+            summary: MessageSummary,
+            fetch_calls: Arc<AtomicUsize>,
+        }
+
+        impl MailBackend for AllMailListBackend {
+            fn list_folders(
+                &mut self,
+            ) -> impl Future<Output = Result<Vec<mail_core::Folder>, MailError>> + Send
+            {
+                std::future::ready(Ok(Vec::new()))
+            }
+
+            fn fetch_summaries(
+                &mut self,
+                _folder: &FolderPath,
+                _limit: u32,
+                _offset: u32,
+            ) -> impl Future<Output = Result<Vec<MessageSummary>, MailError>> + Send {
+                std::future::ready(Ok(vec![self.summary.clone()]))
+            }
+
+            fn fetch_message(
+                &mut self,
+                folder: &FolderPath,
+                uid: MessageUid,
+            ) -> impl Future<Output = Result<MessageDetail, MailError>> + Send {
+                self.fetch_calls.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Err(MailError::MessageNotFound {
+                    folder: folder.clone(),
+                    uid,
+                }))
+            }
+
+            fn save_draft(
+                &mut self,
+                _folder: Option<&FolderPath>,
+                _message: &OutgoingMessage,
+            ) -> impl Future<Output = Result<(FolderPath, MessageUid), MailError>> + Send
+            {
+                std::future::ready(Err(MailError::Internal("unused".to_owned())))
+            }
+
+            fn move_message(
+                &mut self,
+                _from: &FolderPath,
+                _uid: MessageUid,
+                _to: &FolderPath,
+            ) -> impl Future<Output = Result<Option<MessageUid>, MailError>> + Send {
+                std::future::ready(Ok(None))
+            }
+
+            fn append_message(
+                &mut self,
+                _folder: Option<&FolderPath>,
+                _raw_rfc5322: &[u8],
+            ) -> impl Future<Output = Result<(FolderPath, MessageUid), MailError>> + Send
+            {
+                std::future::ready(Err(MailError::Internal("unused".to_owned())))
+            }
+
+            fn sync_folder(
+                &mut self,
+                folder: &FolderPath,
+                _cursor: Option<&mail_core::SyncCursor>,
+            ) -> impl Future<Output = Result<mail_core::SyncReport, MailError>> + Send {
+                std::future::ready(Ok(mail_core::SyncReport {
+                    folder: folder.clone(),
+                    new_messages: Vec::new(),
+                    uid_validity_reset: false,
+                    cursor: mail_core::SyncCursor {
+                        folder: folder.clone(),
+                        uid_validity: mail_core::UidValidity::new(1).unwrap(),
+                        uid_next: MessageUid::new(1).unwrap(),
+                        highest_modseq: None,
+                    },
+                }))
+            }
+
+            fn idle_once(
+                &mut self,
+                _folder: &FolderPath,
+                _timeout: std::time::Duration,
+            ) -> impl Future<Output = Result<mail_core::IdleWakeup, MailError>> + Send {
+                std::future::ready(Ok(mail_core::IdleWakeup::Timeout))
+            }
+
+            fn noop(&mut self) -> impl Future<Output = Result<(), MailError>> + Send {
+                std::future::ready(Ok(()))
+            }
+
+            fn search_messages(
+                &mut self,
+                _folder: &FolderPath,
+                _query: &str,
+                _limit: u32,
+            ) -> impl Future<Output = Result<Vec<MessageSummary>, MailError>> + Send {
+                std::future::ready(Ok(Vec::new()))
+            }
+
+            fn set_flags(
+                &mut self,
+                _folder: &FolderPath,
+                _uid: MessageUid,
+                _seen: Option<bool>,
+                _flagged: Option<bool>,
+            ) -> impl Future<Output = Result<(), MailError>> + Send {
+                std::future::ready(Ok(()))
+            }
+        }
+
+        let acc_id = AccountId::new("crossfolder").unwrap();
+        let inbox = FolderPath::new("INBOX").unwrap();
+        let all_mail = FolderPath::new("[Gmail]/All Mail").unwrap();
+        let shared_mid = MessageId::new("<dup-msg@example.com>").unwrap();
+        let all_mail_uid = MessageUid::new(6244).unwrap();
+        let fetch_calls = Arc::new(AtomicUsize::new(0));
+        let sock = temp_socket_path("cross-folder");
+        let _ = fs::remove_file(&sock);
+
+        let all_summary = MessageSummary {
+            folder: all_mail.clone(),
+            uid: all_mail_uid,
+            message_id: Some(shared_mid.clone()),
+            subject: "Invoice".to_owned(),
+            from: vec![EmailAddress::address_only("billing@example.com").unwrap()],
+            to: vec![EmailAddress::address_only("me@example.com").unwrap()],
+            date: None,
+            flags: Vec::new(),
+            has_attachments: false,
+            size_bytes: 4096,
+            preview: None,
+        };
+        let backend = AllMailListBackend {
+            summary: all_summary,
+            fetch_calls: Arc::clone(&fetch_calls),
+        };
+        let handle = start_with_registry(DaemonConfig::in_memory(sock.clone()), {
+            let acc_id = acc_id.clone();
+            move |store, event_bus, shutdown, tracker| {
+                let actor = spawn_account_actor_with_options(
+                    acc_id.clone(),
+                    backend,
+                    store.clone(),
+                    event_bus.clone(),
+                    shutdown.clone(),
+                    tracker,
+                    ActorOptions::default(),
+                );
+                let mut map = HashMap::new();
+                map.insert(acc_id, actor);
+                ActorRegistry::new(map, Vec::new())
+            }
+        })
+        .await
+        .unwrap();
+
+        let store = handle.store();
+        store
+            .upsert_account(AccountSummary {
+                id: acc_id.clone(),
+                display_name: "Cross Folder".to_owned(),
+                email: EmailAddress::address_only("me@example.com").unwrap(),
+                protocol: ProtocolKind::ImapSmtp,
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_folder(
+                acc_id.clone(),
+                mail_core::Folder {
+                    path: inbox.clone(),
+                    name: "INBOX".to_owned(),
+                    special_use: Some(mail_core::SpecialUse::Inbox),
+                    delimiter: Some('/'),
+                    selectable: true,
+                    unread_count: None,
+                    total_count: None,
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .upsert_message(
+                acc_id.clone(),
+                MessageDetail {
+                    summary: MessageSummary {
+                        folder: inbox.clone(),
+                        uid: MessageUid::new(100).unwrap(),
+                        message_id: Some(shared_mid),
+                        subject: "Invoice".to_owned(),
+                        from: vec![EmailAddress::address_only("billing@example.com").unwrap()],
+                        to: vec![EmailAddress::address_only("me@example.com").unwrap()],
+                        date: None,
+                        flags: Vec::new(),
+                        has_attachments: false,
+                        size_bytes: 4096,
+                        preview: Some("Paid".to_owned()),
+                    },
+                    cc: Vec::new(),
+                    in_reply_to: None,
+                    references: Vec::new(),
+                    text_body: Some("Invoice body cached in INBOX".to_owned()),
+                    html_body: None,
+                    attachments: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+
+        // ListMessages 应将 `[Gmail]/All Mail` 摘要落盘；随后 ReadMessage 应通过 message_id 零远端请求命中 INBOX 正文。
+        let list_resp = send_request(
+            &sock,
+            1,
+            Request::ListMessages {
+                account: acc_id.clone(),
+                folder: all_mail.clone(),
+                limit: 10,
+                offset: 0,
+            },
+        )
+        .await;
+        assert!(matches!(
+            list_resp.result,
+            ResponseResult::Ok {
+                data: Response::Messages(ref rows)
+            } if rows.len() == 1
+        ));
+
+        let read_resp = send_request(
+            &sock,
+            2,
+            Request::ReadMessage {
+                account: acc_id,
+                folder: all_mail.clone(),
+                uid: all_mail_uid,
+            },
+        )
+        .await;
+        assert!(matches!(
+            read_resp.result,
+            ResponseResult::Ok {
+                data: Response::Message(ref d)
+            } if d.summary.folder == all_mail
+                && d.summary.uid == all_mail_uid
+                && d.text_body.as_deref() == Some("Invoice body cached in INBOX")
+        ));
+        assert_eq!(fetch_calls.load(Ordering::SeqCst), 0);
 
         handle.shutdown();
         handle.wait().await.unwrap();

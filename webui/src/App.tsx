@@ -238,6 +238,7 @@ export default function App() {
   const [activeQuery, setActiveQuery] = useState('');
 
   const [selectedAccountId, setSelectedAccountId] = useState<string>('');
+  const [selectedSummary, setSelectedSummary] = useState<AccountMessage | null>(null);
   const [selectedDetail, setSelectedDetail] = useState<MessageDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
 
@@ -262,6 +263,7 @@ export default function App() {
   const detailCacheRef = useRef<Map<string, MessageDetail>>(new Map());
   const nextOffsetRef = useRef(0);
   const listReqSeqRef = useRef(0);
+  const detailReqSeqRef = useRef(0);
 
   const isUnified = activeAccount === ALL_ACCOUNTS;
   const activeFolders = isUnified ? [] : foldersByAccount[activeAccount] ?? [];
@@ -614,7 +616,9 @@ export default function App() {
 
   const openMessage = useCallback(
     async (summary: AccountMessage) => {
+      const reqSeq = ++detailReqSeqRef.current;
       setSelectedAccountId(summary.accountId);
+      setSelectedSummary(summary);
       if (!foldersRef.current[summary.accountId]) {
         void loadFolders(summary.accountId);
       }
@@ -622,6 +626,10 @@ export default function App() {
       const shouldAutoSeen = !isSeen(summary.flags) && view !== 'drafts';
       if (shouldAutoSeen) {
         patchMessageFlags(summary.accountId, summary.folder, summary.uid, true, undefined);
+      }
+
+      const fireAutoSeen = () => {
+        if (!shouldAutoSeen) return;
         void rpcCall(activeProfile, 'set_flags', {
           account: summary.accountId,
           folder: summary.folder,
@@ -631,18 +639,30 @@ export default function App() {
           patchMessageFlags(summary.accountId, summary.folder, summary.uid, false, undefined);
           handleApiError(err);
         });
-      }
+      };
 
       const key = `${summary.accountId}:${summary.folder}:${summary.uid}`;
       const cached = detailCacheRef.current.get(key);
       if (cached) {
-        setSelectedDetail(cached);
+        const nextDetail = shouldAutoSeen
+          ? {
+              ...cached,
+              summary: {
+                ...cached.summary,
+                flags: applyFlagPatch(cached.summary.flags, true, undefined),
+              },
+            }
+          : cached;
+        detailCacheRef.current.set(key, nextDetail);
+        setSelectedDetail(nextDetail);
         setLoadingDetail(false);
+        fireAutoSeen();
         return;
       }
 
       setLoadingDetail(true);
       try {
+        // 必须先拉取正文再发 set_flags，避免单线程 AccountActor 上 set_flags 阻塞 read_message。
         const fetched = await rpcCall<MessageDetail>(activeProfile, 'read_message', {
           account: summary.accountId,
           folder: summary.folder,
@@ -662,11 +682,16 @@ export default function App() {
           if (oldest) detailCacheRef.current.delete(oldest);
         }
         detailCacheRef.current.set(key, detail);
-        setSelectedDetail(detail);
+        if (reqSeq === detailReqSeqRef.current) {
+          setSelectedDetail(detail);
+          setLoadingDetail(false);
+        }
+        fireAutoSeen();
       } catch (err) {
-        handleApiError(err);
-      } finally {
-        setLoadingDetail(false);
+        if (reqSeq === detailReqSeqRef.current) {
+          setLoadingDetail(false);
+          handleApiError(err);
+        }
       }
     },
     [view, loadFolders, activeProfile, patchMessageFlags, handleApiError],
@@ -816,7 +841,10 @@ export default function App() {
     const nextFolder = folderPath ?? activeFolder;
     setView(next);
     if (folderPath !== undefined) setActiveFolder(folderPath);
+    detailReqSeqRef.current++;
+    setSelectedSummary(null);
     setSelectedDetail(null);
+    setLoadingDetail(false);
     setListFilter('all');
     if (next !== 'outbox') {
       const cached = listCacheRef.current.get(`${activeAccount}:${next}:${nextFolder}`);
@@ -902,7 +930,10 @@ export default function App() {
         to: targetFolder,
       });
       showToast('已移动邮件');
+      detailReqSeqRef.current++;
+      setSelectedSummary(null);
       setSelectedDetail(null);
+      setLoadingDetail(false);
       setMessages((prev) =>
         prev.filter(
           (m) =>
@@ -932,7 +963,10 @@ export default function App() {
     showToast(`已移除邮箱 ${accountId}`);
     if (activeAccount === accountId) {
       setActiveAccount('');
+      detailReqSeqRef.current++;
+      setSelectedSummary(null);
       setSelectedDetail(null);
+      setLoadingDetail(false);
     }
     setFoldersByAccount((prev) => {
       const next = { ...prev };
@@ -1101,7 +1135,10 @@ export default function App() {
               onClick={() => {
                 setActiveAccount(ALL_ACCOUNTS);
                 if (view === 'folder') setView('all');
+                detailReqSeqRef.current++;
+                setSelectedSummary(null);
                 setSelectedDetail(null);
+                setLoadingDetail(false);
                 setMobileMenuOpen(false);
               }}
               className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-[13px] transition ${
@@ -1127,7 +1164,10 @@ export default function App() {
                 onClick={() => {
                   setActiveAccount(acc.id);
                   if (view === 'outbox') setView('all');
+                  detailReqSeqRef.current++;
+                  setSelectedSummary(null);
                   setSelectedDetail(null);
+                  setLoadingDetail(false);
                   setMobileMenuOpen(false);
                 }}
                 className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] transition ${
@@ -1596,10 +1636,11 @@ export default function App() {
                   {visibleMessages.map((m) => {
                     const seen = isSeen(m.flags);
                     const flagged = isFlagged(m.flags);
+                    const activeSummary = selectedSummary ?? selectedDetail?.summary ?? null;
                     const active =
                       selectedAccountId === m.accountId &&
-                      selectedDetail?.summary.uid === m.uid &&
-                      selectedDetail?.summary.folder === m.folder;
+                      activeSummary?.uid === m.uid &&
+                      activeSummary?.folder === m.folder;
                     const primaryAddr =
                       view === 'drafts' || view === 'sent' ? m.to[0] : m.from[0];
                     const senderName =
@@ -1803,6 +1844,7 @@ export default function App() {
             <MessagePane
               accountId={selectedAccountId}
               detail={selectedDetail}
+              pendingSummary={selectedSummary}
               loading={loadingDetail}
               folders={selectedFolders}
               isDraft={
@@ -1819,7 +1861,12 @@ export default function App() {
               onOpenSettings={() => setShowSettingsModal(true)}
               onToggleSeen={handleToggleSeen}
               onToggleFlagged={handleToggleFlagged}
-              onBack={() => setSelectedDetail(null)}
+              onBack={() => {
+                detailReqSeqRef.current++;
+                setSelectedSummary(null);
+                setSelectedDetail(null);
+                setLoadingDetail(false);
+              }}
               onReply={(accId, detail) => {
                 setComposeAccountId(accId);
                 setEditDraftTarget(null);

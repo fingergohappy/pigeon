@@ -445,6 +445,89 @@ impl MailStore {
         collect_decoded_rows(rows, "list_messages")
     }
 
+    /// 批量写入或刷新邮件摘要元数据（不会覆盖已缓存的正文、附件、抄送或引用头）。
+    pub fn upsert_message_summaries(
+        &self,
+        account_id: &AccountId,
+        summaries: &[MessageSummary],
+    ) -> Result<(), MailError> {
+        if summaries.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|err| storage_err("begin upsert_message_summaries tx", err))?;
+        {
+            let mut ensure_folder = tx
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO folders (
+                         account_id, path, name, special_use, delimiter, selectable
+                     ) VALUES (?1, ?2, ?2, NULL, NULL, 1)",
+                )
+                .map_err(|err| storage_err("prepare ensure_folder", err))?;
+            let mut upsert = tx
+                .prepare_cached(
+                    "INSERT INTO messages (
+                         account_id, folder_path, uid, message_id, subject,
+                         from_json, to_json, cc_json, date_rfc3339, flags_json,
+                         has_attachments, size_bytes, preview, in_reply_to,
+                         references_json, text_body, html_body, attachments_json
+                     ) VALUES (
+                         ?1, ?2, ?3, ?4, ?5,
+                         ?6, ?7, '[]', ?8, ?9,
+                         ?10, ?11, ?12, NULL,
+                         '[]', NULL, NULL, '[]'
+                     )
+                     ON CONFLICT(account_id, folder_path, uid) DO UPDATE SET
+                         message_id      = COALESCE(excluded.message_id, messages.message_id),
+                         subject         = excluded.subject,
+                         from_json       = excluded.from_json,
+                         to_json         = excluded.to_json,
+                         date_rfc3339    = excluded.date_rfc3339,
+                         flags_json      = excluded.flags_json,
+                         has_attachments = MAX(messages.has_attachments, excluded.has_attachments),
+                         size_bytes      = excluded.size_bytes,
+                         preview         = COALESCE(excluded.preview, messages.preview)",
+                )
+                .map_err(|err| storage_err("prepare upsert_message_summaries", err))?;
+
+            for s in summaries {
+                let from_json = to_json(&s.from, "message.from")?;
+                let to_json_str = to_json(&s.to, "message.to")?;
+                let flags_json = to_json(&s.flags, "message.flags")?;
+                let date_str = s.date.map(format_datetime).transpose()?;
+                let size_bytes =
+                    i64::try_from(s.size_bytes).map_err(|_| MailError::InvalidInput {
+                        field: "message.size_bytes",
+                        reason: "exceeds SQLite signed 64-bit integer range".to_owned(),
+                    })?;
+
+                ensure_folder
+                    .execute(params![account_id.as_str(), s.folder.as_str()])
+                    .map_err(|err| storage_err("ensure_folder", err))?;
+                upsert
+                    .execute(params![
+                        account_id.as_str(),
+                        s.folder.as_str(),
+                        i64::from(s.uid.get()),
+                        s.message_id.as_ref().map(MessageId::as_str),
+                        s.subject,
+                        from_json,
+                        to_json_str,
+                        date_str,
+                        flags_json,
+                        i64::from(s.has_attachments),
+                        size_bytes,
+                        s.preview,
+                    ])
+                    .map_err(|err| storage_err("upsert_message_summary", err))?;
+            }
+        }
+        tx.commit()
+            .map_err(|err| storage_err("commit upsert_message_summaries tx", err))
+    }
+
     /// 读取单封缓存邮件的完整详情。
     pub fn get_message(
         &self,
@@ -465,6 +548,72 @@ impl MailStore {
             .optional()
             .map_err(|err| storage_err("get_message", err))?
             .transpose()
+    }
+
+    /// 读取单封缓存邮件详情；若当前目录行仅有摘要但同账号其他目录存在相同 `message_id` 的正文，则直接复用。
+    pub fn get_message_with_body_fallback(
+        &self,
+        account_id: &AccountId,
+        folder: &FolderPath,
+        uid: MessageUid,
+    ) -> Result<Option<MessageDetail>, MailError> {
+        let Some(mut detail) = self.get_message(account_id, folder, uid)? else {
+            return Ok(None);
+        };
+        if detail.text_body.is_some() || detail.html_body.is_some() {
+            return Ok(Some(detail));
+        }
+        let Some(ref mid) = detail.summary.message_id else {
+            return Ok(Some(detail));
+        };
+
+        let sibling = self
+            .conn
+            .query_row(
+                "SELECT cc_json, in_reply_to, references_json, text_body, html_body, attachments_json, preview
+                 FROM messages
+                 WHERE account_id = ?1 AND message_id = ?2
+                   AND (text_body IS NOT NULL OR html_body IS NOT NULL)
+                 ORDER BY id DESC
+                 LIMIT 1",
+                params![account_id.as_str(), mid.as_str()],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|err| storage_err("get_message sibling body fallback", err))?;
+
+        if let Some((
+            cc_json,
+            in_reply_to_raw,
+            refs_json,
+            text_body,
+            html_body,
+            attachments_json,
+            preview,
+        )) = sibling
+        {
+            detail.cc = from_json(&cc_json, "message.cc")?;
+            detail.in_reply_to = in_reply_to_raw.map(MessageId::new).transpose()?;
+            detail.references = from_json(&refs_json, "message.references")?;
+            detail.text_body = text_body;
+            detail.html_body = html_body;
+            detail.attachments = from_json(&attachments_json, "message.attachments")?;
+            if detail.summary.preview.is_none() {
+                detail.summary.preview = preview;
+            }
+            detail.summary.has_attachments |= !detail.attachments.is_empty();
+        }
+        Ok(Some(detail))
     }
 
     /// 使用 FTS5 `bm25()` 相关性排序检索指定账号下的邮件。

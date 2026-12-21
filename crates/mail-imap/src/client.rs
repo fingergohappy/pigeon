@@ -101,6 +101,8 @@ pub struct ImapBackend {
     config: ImapConfig,
     auth: ImapAuth,
     session: Option<ImapSession>,
+    /// 当前会话已选中的目录及是否为读写模式（`(folder, read_write)`），避免重复发送 `EXAMINE`/`SELECT`。
+    selected_folder: Option<(FolderPath, bool)>,
 }
 
 impl ImapBackend {
@@ -112,6 +114,7 @@ impl ImapBackend {
             config,
             auth: ImapAuth::Password(secret),
             session: None,
+            selected_folder: None,
         }
     }
 
@@ -143,6 +146,7 @@ impl ImapBackend {
             config,
             auth: ImapAuth::XOAuth2(provider),
             session: None,
+            selected_folder: None,
         }
     }
 
@@ -151,6 +155,7 @@ impl ImapBackend {
         if self.session.is_none() {
             let new_session = self.connect_and_login().await?;
             self.session = Some(new_session);
+            self.selected_folder = None;
         }
         // 上面已经保证 `self.session` 为 `Some`。
         self.session
@@ -254,6 +259,7 @@ impl ImapBackend {
     /// 丢弃当前可能已损坏的会话，使下次操作自动重新建连。
     fn reset_session(&mut self) {
         self.session = None;
+        self.selected_folder = None;
     }
 }
 
@@ -299,7 +305,9 @@ impl MailBackend for ImapBackend {
                 .await
             }
         };
-        if res.is_err() {
+        if res.is_ok() {
+            self.selected_folder = Some((folder.clone(), false));
+        } else {
             self.reset_session();
         }
         res
@@ -310,13 +318,19 @@ impl MailBackend for ImapBackend {
         folder: &FolderPath,
         uid: MessageUid,
     ) -> Result<MessageDetail, MailError> {
-        let session = self.ensure_connected().await?;
+        let _ = self.ensure_connected().await?;
+        let Some(session) = self.session.as_mut() else {
+            return Err(MailError::Internal(
+                "imap session missing after connect".to_owned(),
+            ));
+        };
+        let selected = &mut self.selected_folder;
         let res = match session {
             ImapSession::Tls(s) => {
                 with_imap_timeout(
                     IMAP_OP_TIMEOUT,
                     "fetch_message",
-                    fetch_message_inner(s, folder, uid),
+                    fetch_message_inner(s, selected, folder, uid),
                 )
                 .await
             }
@@ -324,7 +338,7 @@ impl MailBackend for ImapBackend {
                 with_imap_timeout(
                     IMAP_OP_TIMEOUT,
                     "fetch_message",
-                    fetch_message_inner(s, folder, uid),
+                    fetch_message_inner(s, selected, folder, uid),
                 )
                 .await
             }
@@ -375,7 +389,9 @@ impl MailBackend for ImapBackend {
                 .await
             }
         };
-        if res.is_err() {
+        if res.is_ok() {
+            self.selected_folder = Some((target_folder.clone(), false));
+        } else {
             self.reset_session();
         }
         res.map(|uid| (target_folder, uid))
@@ -406,7 +422,9 @@ impl MailBackend for ImapBackend {
                 .await
             }
         };
-        if res.is_err() {
+        if res.is_ok() {
+            self.selected_folder = Some((from.clone(), true));
+        } else {
             self.reset_session();
         }
         res
@@ -447,7 +465,9 @@ impl MailBackend for ImapBackend {
                 .await
             }
         };
-        if res.is_err() {
+        if res.is_ok() {
+            self.selected_folder = Some((target_folder.clone(), false));
+        } else {
             self.reset_session();
         }
         res.map(|uid| (target_folder, uid))
@@ -477,7 +497,9 @@ impl MailBackend for ImapBackend {
                 .await
             }
         };
-        if res.is_err() {
+        if res.is_ok() {
+            self.selected_folder = Some((folder.clone(), false));
+        } else {
             self.reset_session();
         }
         res
@@ -502,43 +524,67 @@ impl MailBackend for ImapBackend {
         // 结束后通过带超时的 `done().await` 再把会话放回 `self.session`，实现无重连复用。
         let _ = self.ensure_connected().await?;
         let Some(owned_session) = self.session.take() else {
+            self.selected_folder = None;
             return Ok(IdleWakeup::Disconnected);
         };
+        let already_selected = self
+            .selected_folder
+            .as_ref()
+            .is_some_and(|(f, _)| f == folder);
+        let next_rw = self
+            .selected_folder
+            .as_ref()
+            .filter(|(f, _)| f == folder)
+            .is_some_and(|(_, rw)| *rw);
 
         match owned_session {
             ImapSession::Tls(mut s) => {
-                let examined =
-                    tokio::time::timeout(IMAP_QUICK_TIMEOUT, s.examine(folder.as_str())).await;
-                if !matches!(examined, Ok(Ok(_))) {
-                    return Ok(IdleWakeup::Disconnected);
+                if !already_selected {
+                    let examined =
+                        tokio::time::timeout(IMAP_QUICK_TIMEOUT, s.examine(folder.as_str())).await;
+                    if !matches!(examined, Ok(Ok(_))) {
+                        self.selected_folder = None;
+                        return Ok(IdleWakeup::Disconnected);
+                    }
                 }
                 match run_idle_inner(*s, timeout, cancel).await {
                     Ok((maybe_session, wakeup)) => {
                         if let Some(session) = maybe_session {
                             self.session = Some(ImapSession::Tls(Box::new(session)));
+                            self.selected_folder = Some((folder.clone(), next_rw));
+                        } else {
+                            self.selected_folder = None;
                         }
                         Ok(wakeup)
                     }
                     Err(err) => {
+                        self.selected_folder = None;
                         debug!(account = %self.account_id, error = %err, "imap IDLE failed");
                         Err(err)
                     }
                 }
             }
             ImapSession::Plain(mut s) => {
-                let examined =
-                    tokio::time::timeout(IMAP_QUICK_TIMEOUT, s.examine(folder.as_str())).await;
-                if !matches!(examined, Ok(Ok(_))) {
-                    return Ok(IdleWakeup::Disconnected);
+                if !already_selected {
+                    let examined =
+                        tokio::time::timeout(IMAP_QUICK_TIMEOUT, s.examine(folder.as_str())).await;
+                    if !matches!(examined, Ok(Ok(_))) {
+                        self.selected_folder = None;
+                        return Ok(IdleWakeup::Disconnected);
+                    }
                 }
                 match run_idle_inner(*s, timeout, cancel).await {
                     Ok((maybe_session, wakeup)) => {
                         if let Some(session) = maybe_session {
                             self.session = Some(ImapSession::Plain(Box::new(session)));
+                            self.selected_folder = Some((folder.clone(), next_rw));
+                        } else {
+                            self.selected_folder = None;
                         }
                         Ok(wakeup)
                     }
                     Err(err) => {
+                        self.selected_folder = None;
                         debug!(account = %self.account_id, error = %err, "imap IDLE failed");
                         Err(err)
                     }
@@ -585,13 +631,19 @@ impl MailBackend for ImapBackend {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let session = self.ensure_connected().await?;
+        let _ = self.ensure_connected().await?;
+        let Some(session) = self.session.as_mut() else {
+            return Err(MailError::Internal(
+                "imap session missing after connect".to_owned(),
+            ));
+        };
+        let selected = &mut self.selected_folder;
         let res = match session {
             ImapSession::Tls(s) => {
                 with_imap_timeout(
                     IMAP_OP_TIMEOUT,
                     "search_messages",
-                    search_messages_inner(s, folder, trimmed, limit),
+                    search_messages_inner(s, selected, folder, trimmed, limit),
                 )
                 .await
             }
@@ -599,7 +651,7 @@ impl MailBackend for ImapBackend {
                 with_imap_timeout(
                     IMAP_OP_TIMEOUT,
                     "search_messages",
-                    search_messages_inner(s, folder, trimmed, limit),
+                    search_messages_inner(s, selected, folder, trimmed, limit),
                 )
                 .await
             }
@@ -620,13 +672,19 @@ impl MailBackend for ImapBackend {
         if seen.is_none() && flagged.is_none() {
             return Ok(());
         }
-        let session = self.ensure_connected().await?;
+        let _ = self.ensure_connected().await?;
+        let Some(session) = self.session.as_mut() else {
+            return Err(MailError::Internal(
+                "imap session missing after connect".to_owned(),
+            ));
+        };
+        let selected = &mut self.selected_folder;
         let res = match session {
             ImapSession::Tls(s) => {
                 with_imap_timeout(
                     IMAP_QUICK_TIMEOUT,
                     "set_flags",
-                    set_flags_inner(s, folder, uid, seen, flagged),
+                    set_flags_inner(s, selected, folder, uid, seen, flagged),
                 )
                 .await
             }
@@ -634,7 +692,7 @@ impl MailBackend for ImapBackend {
                 with_imap_timeout(
                     IMAP_QUICK_TIMEOUT,
                     "set_flags",
-                    set_flags_inner(s, folder, uid, seen, flagged),
+                    set_flags_inner(s, selected, folder, uid, seen, flagged),
                 )
                 .await
             }
@@ -787,16 +845,42 @@ where
     Ok(summaries)
 }
 
+/// 仅在目标目录变化或需要从只读升级为读写时才发送 `EXAMINE` / `SELECT`，减少一次跨境 RTT。
+async fn ensure_selected<T>(
+    session: &mut Session<T>,
+    current: &mut Option<(FolderPath, bool)>,
+    folder: &FolderPath,
+    read_write: bool,
+) -> Result<(), MailError>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    if current
+        .as_ref()
+        .is_some_and(|(f, rw)| f == folder && (!read_write || *rw))
+    {
+        return Ok(());
+    }
+    if read_write {
+        session.select(folder.as_str()).await.map_err(imap_err)?;
+    } else {
+        session.examine(folder.as_str()).await.map_err(imap_err)?;
+    }
+    *current = Some((folder.clone(), read_write));
+    Ok(())
+}
+
 /// 泛型实现读取单封完整邮件（`BODY.PEEK[]` 不修改 `\Seen` 状态）。
 async fn fetch_message_inner<T>(
     session: &mut Session<T>,
+    selected: &mut Option<(FolderPath, bool)>,
     folder: &FolderPath,
     uid: MessageUid,
 ) -> Result<MessageDetail, MailError>
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
-    session.examine(folder.as_str()).await.map_err(imap_err)?;
+    ensure_selected(session, selected, folder, false).await?;
     let fetches: Vec<Fetch> = session
         .uid_fetch(uid.to_string(), "(UID FLAGS RFC822.SIZE BODY.PEEK[])")
         .await
@@ -1099,6 +1183,7 @@ pub fn build_imap_search_query(
 /// 泛型实现远端服务端搜索（按 UID 倒序截取前 `limit` 封并仅拉取头部摘要）。
 async fn search_messages_inner<T>(
     session: &mut Session<T>,
+    selected: &mut Option<(FolderPath, bool)>,
     folder: &FolderPath,
     query: &str,
     limit: u32,
@@ -1111,7 +1196,7 @@ where
     let has_non_sync_literal = caps.has_str("LITERAL+") || caps.has_str("LITERAL-");
     let criteria = build_imap_search_query(query, has_x_gm_ext, has_non_sync_literal);
 
-    session.examine(folder.as_str()).await.map_err(imap_err)?;
+    ensure_selected(session, selected, folder, false).await?;
     let matched_uids = session.uid_search(&criteria).await.map_err(imap_err)?;
     if matched_uids.is_empty() {
         return Ok(Vec::new());
@@ -1159,6 +1244,7 @@ where
 /// 泛型实现修改单封邮件的远端 IMAP 标记（`\Seen` / `\Flagged`）。
 async fn set_flags_inner<T>(
     session: &mut Session<T>,
+    selected: &mut Option<(FolderPath, bool)>,
     folder: &FolderPath,
     uid: MessageUid,
     seen: Option<bool>,
@@ -1187,7 +1273,7 @@ where
         return Ok(());
     }
 
-    session.select(folder.as_str()).await.map_err(imap_err)?;
+    ensure_selected(session, selected, folder, true).await?;
     let uid_str = uid.to_string();
     if !add_flags.is_empty() {
         let query = format!("+FLAGS.SILENT ({})", add_flags.join(" "));

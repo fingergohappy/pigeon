@@ -39,6 +39,8 @@ pub struct ActorOptions {
     pub idle_folder: FolderPath,
     /// 单轮 `IDLE` 等待超时（RFC 2177 建议不超过 29 分钟，默认 10 分钟）。
     pub idle_timeout: Duration,
+    /// 处理完交互命令后延迟重新进入 `IDLE` 的宽限窗口，避免连续点击反复 `DONE` / `EXAMINE`。
+    pub idle_grace: Duration,
     /// 断线重连初始退避时长。
     pub initial_backoff: Duration,
     /// 断线重连最大退避时长。
@@ -53,6 +55,7 @@ impl Default for ActorOptions {
             idle_folder: FolderPath::new("INBOX").unwrap_or_else(|_| unreachable!()),
             // 缩短至 4 分钟，避免被 NAT / Mihomo Fake-IP TUN 静默掐断成半开连接。
             idle_timeout: Duration::from_secs(240),
+            idle_grace: Duration::from_secs(15),
             initial_backoff: Duration::from_secs(2),
             max_backoff: Duration::from_secs(300),
         }
@@ -408,6 +411,7 @@ where
         let mut pending_backoff: Option<Duration> = None;
         let mut initial_synced = false;
         let mut idle_folder = options.idle_folder.clone();
+        let mut idle_resume_at: Option<tokio::time::Instant> = None;
 
         loop {
             if shutdown.is_cancelled() {
@@ -444,6 +448,9 @@ where
                         Some(msg),
                     ),
                 }
+                if !options.idle_grace.is_zero() {
+                    idle_resume_at = Some(tokio::time::Instant::now() + options.idle_grace);
+                }
             }
 
             // 清理已处理命令遗留的 notify permit，若期间又有新命令入队则立即回到顶部处理。
@@ -474,6 +481,9 @@ where
                     maybe_cmd = rx.recv() => {
                         let Some(cmd) = maybe_cmd else { break; };
                         handle_single_cmd(&account_id, &mut backend, &store, &event_bus, &status_tx, cmd).await;
+                        if !options.idle_grace.is_zero() {
+                            idle_resume_at = Some(tokio::time::Instant::now() + options.idle_grace);
+                        }
                         continue;
                     }
                     () = tokio::time::sleep(delay) => {}
@@ -526,6 +536,24 @@ where
             }
             if !rx.is_empty() {
                 continue;
+            }
+
+            // 若刚处理完交互命令，先在宽限窗口内保持当前目录会话，避免连续点击反复 `DONE` / `EXAMINE`。
+            if let Some(deadline) = idle_resume_at {
+                tokio::select! {
+                    () = shutdown.cancelled() => break,
+                    maybe_cmd = rx.recv() => {
+                        let Some(cmd) = maybe_cmd else { break; };
+                        handle_single_cmd(&account_id, &mut backend, &store, &event_bus, &status_tx, cmd).await;
+                        if !options.idle_grace.is_zero() {
+                            idle_resume_at = Some(tokio::time::Instant::now() + options.idle_grace);
+                        }
+                        continue;
+                    }
+                    () = tokio::time::sleep_until(deadline) => {
+                        idle_resume_at = None;
+                    }
+                }
             }
 
             // 进入一轮可优雅打断的 `IDLE` 监听：收到命令或退出信号时先发 `DONE` 归还 TLS 会话。
@@ -763,6 +791,13 @@ async fn execute_command<B: MailBackend>(
         } => {
             let res = backend.fetch_summaries(&folder, limit, offset).await;
             if let Ok(ref summaries) = res {
+                if !summaries.is_empty()
+                    && let Err(err) = store
+                        .upsert_message_summaries(account_id.clone(), summaries.clone())
+                        .await
+                {
+                    warn!(account = %account_id, folder = %folder, error = %err, "failed to cache message summaries");
+                }
                 let count = u32::try_from(summaries.len()).unwrap_or(u32::MAX);
                 event_bus.publish(Event::SyncCompleted {
                     account: account_id.clone(),

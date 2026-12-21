@@ -907,10 +907,10 @@ pub(crate) async fn dispatch_request(
             folder,
             uid,
         } => {
-            // 优先命中本地 SQLite 正文缓存（已读过的邮件毫秒级秒开，不穿透远端 IMAP）。
+            // 优先命中本地 SQLite 正文缓存（支持同账号跨文件夹复用 `message_id` 正文，毫秒级秒开）。
             if let Ok(Some(cached)) = state
                 .store
-                .get_message(account.clone(), folder.clone(), uid)
+                .get_message_with_body_fallback(account.clone(), folder.clone(), uid)
                 .await
                 && (cached.text_body.is_some() || cached.html_body.is_some())
             {

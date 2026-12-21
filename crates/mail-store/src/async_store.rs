@@ -181,6 +181,16 @@ impl AsyncMailStore {
             .await
     }
 
+    /// 批量写入或刷新邮件摘要元数据（不覆盖已缓存的正文）。
+    pub async fn upsert_message_summaries(
+        &self,
+        account_id: AccountId,
+        summaries: Vec<MessageSummary>,
+    ) -> Result<(), MailError> {
+        self.call(move |store| store.upsert_message_summaries(&account_id, &summaries))
+            .await
+    }
+
     /// 读取单封缓存邮件的完整详情。
     pub async fn get_message(
         &self,
@@ -189,6 +199,17 @@ impl AsyncMailStore {
         uid: MessageUid,
     ) -> Result<Option<MessageDetail>, MailError> {
         self.call(move |store| store.get_message(&account_id, &folder, uid))
+            .await
+    }
+
+    /// 读取单封缓存邮件详情；若当前目录行仅有摘要，则按同账号 `message_id` 跨目录复用正文缓存。
+    pub async fn get_message_with_body_fallback(
+        &self,
+        account_id: AccountId,
+        folder: FolderPath,
+        uid: MessageUid,
+    ) -> Result<Option<MessageDetail>, MailError> {
+        self.call(move |store| store.get_message_with_body_fallback(&account_id, &folder, uid))
             .await
     }
 

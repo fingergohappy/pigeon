@@ -32,12 +32,14 @@ import {
   isSeen,
   type Folder,
   type MessageDetail,
+  type MessageSummary,
 } from '../types';
 import { getAccountTone, getAvatarTone, getInitials } from '../ui';
 
 interface Props {
   accountId: string;
   detail: MessageDetail | null;
+  pendingSummary?: MessageSummary | null;
   loading: boolean;
   folders: Folder[];
   isDraft?: boolean;
@@ -119,6 +121,7 @@ function QuoteBlock({ lines }: { lines: string[] }) {
 export function MessagePane({
   accountId,
   detail,
+  pendingSummary = null,
   loading,
   folders,
   isDraft = false,
@@ -156,6 +159,86 @@ export function MessagePane({
   }, [detail?.text_body]);
 
   if (loading) {
+    if (pendingSummary) {
+      const pSender = pendingSummary.from[0];
+      const pLabel = formatShortAddress(pSender);
+      const pTone = getAvatarTone(pSender?.address || pLabel);
+      const pAccTone = getAccountTone(accountId);
+      const pInitials = getInitials(pLabel);
+
+      return (
+        <div
+          className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]"
+          aria-busy="true"
+          aria-label="正在加载邮件正文"
+        >
+          <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] px-3 md:px-6">
+            <div className="flex min-w-0 items-center gap-2">
+              {onBack && (
+                <button
+                  type="button"
+                  onClick={onBack}
+                  aria-label="返回邮件列表"
+                  className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-[var(--border)] bg-[var(--bg-canvas)] px-2 py-1 text-xs font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)] md:hidden"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" /> 返回
+                </button>
+              )}
+              <span className="text-xs text-[var(--text-muted)]">正在加载正文…</span>
+            </div>
+          </div>
+          <div className="min-h-0 flex-1 overflow-y-auto px-5 py-6 md:px-8">
+            <div className="mx-auto max-w-[880px]">
+              <h1 className="text-xl font-semibold leading-snug tracking-[-0.015em] text-[var(--text-primary)] md:text-[22px]">
+                {pendingSummary.subject || '(无主题)'}
+              </h1>
+              <div className="mt-4 flex items-center gap-3 border-b border-[var(--border)] pb-5">
+                <span
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-xs font-semibold"
+                  style={{ backgroundColor: pTone.bg, color: pTone.fg }}
+                  aria-hidden="true"
+                >
+                  {pInitials}
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <span className="truncate text-sm font-semibold text-[var(--text-primary)]">
+                      {pLabel}
+                    </span>
+                    <span className="shrink-0 font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+                      {formatDateFull(pendingSummary.date)}
+                    </span>
+                  </div>
+                  <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-[var(--text-muted)]">
+                    {pSender?.address && <span className="truncate">{pSender.address}</span>}
+                    {accountId && (
+                      <span
+                        className="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium"
+                        style={{ backgroundColor: pAccTone.bg, color: pAccTone.fg }}
+                      >
+                        <span
+                          className="h-1.5 w-1.5 rounded-full"
+                          style={{ backgroundColor: pAccTone.dot }}
+                        />
+                        {accountId}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+              <div className="space-y-3 pt-6">
+                <div className="skeleton-bar h-3.5 w-full" />
+                <div className="skeleton-bar h-3.5 w-11/12" />
+                <div className="skeleton-bar h-3.5 w-4/5" />
+                <div className="skeleton-bar h-3.5 w-3/4" />
+                <div className="skeleton-bar h-3.5 w-2/3" />
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
     return (
       <div
         className="flex h-full flex-col bg-[var(--bg-canvas)]"
