@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ChevronDown,
+  ChevronRight,
   Clock,
   FileEdit,
   Inbox,
@@ -54,6 +56,7 @@ import {
 } from './types';
 import {
   applyTheme,
+  getAccountTone,
   getAvatarTone,
   getInitials,
   loadPrefs,
@@ -77,17 +80,37 @@ interface AccountMessage extends MessageSummary {
 
 const SYSTEM_SPECIAL_USES = new Set(['inbox', 'all', 'flagged', 'sent', 'drafts']);
 
-function stateDotColor(state: string): string {
+function partitionAccountFolders(list: Folder[]): {
+  labels: Folder[];
+  utilities: Folder[];
+} {
+  const labels: Folder[] = [];
+  const utilities: Folder[] = [];
+  for (const f of list) {
+    if (!f.selectable) continue;
+    if (f.special_use && SYSTEM_SPECIAL_USES.has(f.special_use)) continue;
+    if (f.path.toUpperCase() === 'INBOX') continue;
+    if (f.special_use === 'junk' || f.special_use === 'trash') {
+      utilities.push(f);
+    } else {
+      labels.push(f);
+    }
+  }
+  return { labels, utilities };
+}
+
+function accountStateLabel(state: string): string {
   switch (state) {
     case 'idle':
-      return 'bg-emerald-500';
+      return '空闲';
     case 'connecting':
+      return '连接中';
     case 'syncing':
-      return 'bg-blue-500 animate-pulse';
+      return '同步中';
     case 'error':
-      return 'bg-rose-500';
+      return '异常';
     default:
-      return 'bg-stone-400';
+      return '未连接';
   }
 }
 
@@ -201,6 +224,7 @@ export default function App() {
   const [loadingOutbox, setLoadingOutbox] = useState(false);
 
   const [composeOpen, setComposeOpen] = useState(false);
+  const [expandedTrees, setExpandedTrees] = useState<Record<string, boolean>>({});
   const [composeAccountId, setComposeAccountId] = useState<string>('');
   const [replyTarget, setReplyTarget] = useState<MessageDetail | null>(null);
   const [forwardTarget, setForwardTarget] = useState<MessageDetail | null>(null);
@@ -752,21 +776,20 @@ export default function App() {
   }, [accounts]);
 
   // 侧边栏去重：过滤掉已放在顶部「邮件视图」的 5 个系统文件夹
-  const { customLabels, utilityFolders } = useMemo(() => {
-    const labels: Folder[] = [];
-    const utilities: Folder[] = [];
-    for (const f of activeFolders) {
-      if (!f.selectable) continue;
-      if (f.special_use && SYSTEM_SPECIAL_USES.has(f.special_use)) continue;
-      if (f.path.toUpperCase() === 'INBOX') continue;
-      if (f.special_use === 'junk' || f.special_use === 'trash') {
-        utilities.push(f);
-      } else {
-        labels.push(f);
-      }
-    }
-    return { customLabels: labels, utilityFolders: utilities };
-  }, [activeFolders]);
+  const { labels: customLabels, utilities: utilityFolders } = useMemo(
+    () => partitionAccountFolders(activeFolders),
+    [activeFolders],
+  );
+
+  const isTreeExpanded = (accId: string) =>
+    expandedTrees[accId] ?? accounts.length <= 3;
+
+  const toggleTreeExpanded = (accId: string) => {
+    setExpandedTrees((prev) => ({
+      ...prev,
+      [accId]: !(prev[accId] ?? accounts.length <= 3),
+    }));
+  };
 
   const currentListTitle = activeQuery
     ? `搜索 · ${activeQuery}`
@@ -917,10 +940,13 @@ export default function App() {
 
           {accounts.map((acc) => {
             const active = activeAccount === acc.id;
+            const st = accountState(acc.id);
+            const accTone = getAccountTone(acc.id);
             return (
               <button
                 key={acc.id}
                 type="button"
+                title={`${acc.display_name} (${acc.email.address}) · ${accountStateLabel(st)}`}
                 onClick={() => {
                   setActiveAccount(acc.id);
                   if (view === 'outbox') setView('all');
@@ -933,9 +959,17 @@ export default function App() {
                     : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                 }`}
               >
-                <span className="flex min-w-0 items-center gap-2.5">
+                <span className="flex min-w-0 items-center gap-2">
                   <span
-                    className={`h-2 w-2 shrink-0 rounded-full ${stateDotColor(accountState(acc.id))}`}
+                    className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                      st === 'syncing' || st === 'connecting'
+                        ? 'animate-pulse ring-2 ring-blue-500/35'
+                        : st === 'error'
+                          ? 'ring-2 ring-rose-500/50'
+                          : ''
+                    }`}
+                    style={{ backgroundColor: accTone.dot }}
+                    aria-hidden="true"
                   />
                   <span className="truncate">{acc.id}</span>
                 </span>
@@ -957,66 +991,150 @@ export default function App() {
           )}
         </div>
 
-        {/* 分区 3：自定义标签 & 垃圾/回收站 */}
-        {!isUnified && (customLabels.length > 0 || utilityFolders.length > 0) && (
-          <div className="space-y-0.5">
-            {customLabels.length > 0 && (
-              <>
-                <div className="px-2 pb-1 text-[11px] font-medium text-[var(--text-muted)]">
-                  标签与目录
-                </div>
-                {customLabels.map((f) => {
-                  const active = view === 'folder' && !activeQuery && activeFolder === f.path;
-                  return (
-                    <button
-                      key={f.path}
-                      type="button"
-                      onClick={() => switchView('folder', f.path)}
-                      className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-[13px] transition ${
-                        active
-                          ? 'bg-[var(--bg-active)] font-medium text-[var(--accent-text)]'
-                          : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                      }`}
-                    >
-                      <span
-                        className="h-2 w-2 shrink-0 rounded-full"
-                        style={{ backgroundColor: labelDotColor(f.name) }}
-                        aria-hidden="true"
-                      />
-                      <span className="truncate">{f.name}</span>
-                    </button>
-                  );
-                })}
-              </>
-            )}
+        {/* 分区 3：自定义标签 & 垃圾/回收站（全部邮箱模式下按账号折叠） */}
+        {isUnified && accounts.length > 1 ? (
+          <div className="space-y-1">
+            <div className="px-2 pb-1 text-[11px] font-medium text-[var(--text-muted)]">
+              各账号目录
+            </div>
+            {accounts.map((acc) => {
+              const accFolders = foldersByAccount[acc.id] ?? [];
+              const { labels, utilities } = partitionAccountFolders(accFolders);
+              if (labels.length === 0 && utilities.length === 0) return null;
+              const expanded = isTreeExpanded(acc.id);
+              const accTone = getAccountTone(acc.id);
 
-            {utilityFolders.length > 0 && (
-              <div className={customLabels.length > 0 ? 'mt-2 border-t border-[var(--border)] pt-2' : ''}>
-                {utilityFolders.map((f) => {
-                  const active = view === 'folder' && !activeQuery && activeFolder === f.path;
-                  return (
-                    <button
-                      key={f.path}
-                      type="button"
-                      onClick={() => switchView('folder', f.path)}
-                      className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-[13px] transition ${
-                        active
-                          ? 'bg-[var(--bg-active)] font-medium text-[var(--accent-text)]'
-                          : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                      }`}
-                    >
-                      {f.special_use === 'junk' ? (
-                        <AlertTriangle className="h-4 w-4 shrink-0 stroke-[1.75]" />
-                      ) : (
-                        <Trash2 className="h-4 w-4 shrink-0 stroke-[1.75]" />
-                      )}
-                      <span className="truncate">{f.name}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
+              return (
+                <div key={acc.id} className="space-y-0.5">
+                  <button
+                    type="button"
+                    aria-expanded={expanded}
+                    onClick={() => toggleTreeExpanded(acc.id)}
+                    className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1 text-left text-xs font-medium text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    {expanded ? (
+                      <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                    ) : (
+                      <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                    )}
+                    <span
+                      className="h-2 w-2 shrink-0 rounded-full"
+                      style={{ backgroundColor: accTone.dot }}
+                      aria-hidden="true"
+                    />
+                    <span className="truncate">{acc.id}</span>
+                  </button>
+
+                  {expanded && (
+                    <div className="ml-3 space-y-0.5 border-l border-[var(--border)] pl-2">
+                      {labels.map((f) => (
+                        <button
+                          key={f.path}
+                          type="button"
+                          onClick={() => {
+                            setActiveAccount(acc.id);
+                            switchView('folder', f.path);
+                          }}
+                          className="flex w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-[12.5px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        >
+                          <span
+                            className="h-1.5 w-1.5 shrink-0 rounded-full"
+                            style={{ backgroundColor: labelDotColor(f.name) }}
+                            aria-hidden="true"
+                          />
+                          <span className="truncate">{f.name}</span>
+                        </button>
+                      ))}
+                      {utilities.map((f) => (
+                        <button
+                          key={f.path}
+                          type="button"
+                          onClick={() => {
+                            setActiveAccount(acc.id);
+                            switchView('folder', f.path);
+                          }}
+                          className="flex w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-[12.5px] text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        >
+                          {f.special_use === 'junk' ? (
+                            <AlertTriangle className="h-3.5 w-3.5 shrink-0 stroke-[1.75]" />
+                          ) : (
+                            <Trash2 className="h-3.5 w-3.5 shrink-0 stroke-[1.75]" />
+                          )}
+                          <span className="truncate">{f.name}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
+        ) : (
+          !isUnified &&
+          (customLabels.length > 0 || utilityFolders.length > 0) && (
+            <div className="space-y-0.5">
+              {customLabels.length > 0 && (
+                <>
+                  <div className="px-2 pb-1 text-[11px] font-medium text-[var(--text-muted)]">
+                    标签与目录
+                  </div>
+                  {customLabels.map((f) => {
+                    const active = view === 'folder' && !activeQuery && activeFolder === f.path;
+                    return (
+                      <button
+                        key={f.path}
+                        type="button"
+                        onClick={() => switchView('folder', f.path)}
+                        className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-[13px] transition ${
+                          active
+                            ? 'bg-[var(--bg-active)] font-medium text-[var(--accent-text)]'
+                            : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        <span
+                          className="h-2 w-2 shrink-0 rounded-full"
+                          style={{ backgroundColor: labelDotColor(f.name) }}
+                          aria-hidden="true"
+                        />
+                        <span className="truncate">{f.name}</span>
+                      </button>
+                    );
+                  })}
+                </>
+              )}
+
+              {utilityFolders.length > 0 && (
+                <div
+                  className={
+                    customLabels.length > 0 ? 'mt-2 border-t border-[var(--border)] pt-2' : ''
+                  }
+                >
+                  {utilityFolders.map((f) => {
+                    const active = view === 'folder' && !activeQuery && activeFolder === f.path;
+                    return (
+                      <button
+                        key={f.path}
+                        type="button"
+                        onClick={() => switchView('folder', f.path)}
+                        className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-[13px] transition ${
+                          active
+                            ? 'bg-[var(--bg-active)] font-medium text-[var(--accent-text)]'
+                            : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {f.special_use === 'junk' ? (
+                          <AlertTriangle className="h-4 w-4 shrink-0 stroke-[1.75]" />
+                        ) : (
+                          <Trash2 className="h-4 w-4 shrink-0 stroke-[1.75]" />
+                        )}
+                        <span className="truncate">{f.name}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )
         )}
       </nav>
 
@@ -1128,6 +1246,11 @@ export default function App() {
                   <span className="tabular-nums rounded-full bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
                     {visibleMessages.length}
                   </span>
+                  {isUnified && (
+                    <span className="shrink-0 rounded-full border border-[var(--border)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-muted)]">
+                      全部邮箱
+                    </span>
+                  )}
                 </div>
                 <button
                   type="button"
@@ -1384,11 +1507,26 @@ export default function App() {
                                   className="h-3 w-3 shrink-0 fill-amber-400 text-amber-400"
                                 />
                               )}
-                              {isUnified && (
-                                <span className="shrink-0 rounded bg-[var(--bg-subtle)] px-1 py-0.5 font-mono text-[9px] text-[var(--text-secondary)]">
-                                  {m.accountId}
-                                </span>
-                              )}
+                              {isUnified && (() => {
+                                const accTone = getAccountTone(m.accountId);
+                                return (
+                                  <span
+                                    className="inline-flex shrink-0 items-center gap-1 rounded border px-1 py-0.5 font-mono text-[9px] font-medium leading-none"
+                                    style={{
+                                      backgroundColor: accTone.bg,
+                                      color: accTone.fg,
+                                      borderColor: accTone.border,
+                                    }}
+                                  >
+                                    <span
+                                      className="h-1.5 w-1.5 rounded-full"
+                                      style={{ backgroundColor: accTone.dot }}
+                                      aria-hidden="true"
+                                    />
+                                    {m.accountId}
+                                  </span>
+                                );
+                              })()}
                             </div>
                             <span className="tabular-nums shrink-0 text-[11px] text-[var(--text-muted)]">
                               {formatDateShort(m.date)}

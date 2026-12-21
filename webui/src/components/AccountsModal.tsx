@@ -1,7 +1,7 @@
 import { useId, useState } from 'react';
 import { MailPlus, Trash2, X } from 'lucide-react';
 import type { AccountRuntimeStatus, AccountSummary, ProtocolKind } from '../types';
-import { getAvatarTone, getInitials } from '../ui';
+import { getAccountTone, getAvatarTone, getInitials } from '../ui';
 import { ModalDialog } from './ModalDialog';
 
 interface Props {
@@ -152,8 +152,48 @@ export function AccountsModal({ accounts, statuses, onUpsert, onDelete, onClose 
   const [busy, setBusy] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [editingAccId, setEditingAccId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+
+  const isExistingId = accounts.some((a) => a.id === id.trim());
+
+  const resetToNew = () => {
+    setEditingAccId(null);
+    setId('');
+    setDisplayName('');
+    setEmailName('');
+    setEmailAddr('');
+    setSecret('');
+    setError(null);
+    setSuccess(null);
+    applyPreset('gmail');
+  };
+
+  const selectAccountForEdit = (acc: AccountSummary) => {
+    setEditingAccId(acc.id);
+    setId(acc.id);
+    setDisplayName(acc.display_name);
+    setEmailAddr(acc.email.address);
+    setEmailName(acc.email.name ?? '');
+    setProtocol(acc.protocol);
+    setSecret('');
+    setError(null);
+    setSuccess(null);
+    if (acc.protocol === 'jmap') {
+      setPresetKey('fastmail');
+    } else if (acc.email.address.endsWith('@qq.com')) {
+      applyPreset('qq');
+    } else if (acc.email.address.endsWith('@163.com')) {
+      applyPreset('163');
+    } else if (acc.email.address.endsWith('@outlook.com') || acc.email.address.endsWith('@hotmail.com')) {
+      applyPreset('outlook');
+    } else if (acc.email.address.endsWith('@gmail.com')) {
+      applyPreset('gmail');
+    } else {
+      setPresetKey('custom');
+    }
+  };
 
   const applyPreset = (key: string) => {
     setPresetKey(key);
@@ -206,6 +246,7 @@ export function AccountsModal({ accounts, statuses, onUpsert, onDelete, onClose 
         sync_on_start: syncOnStart,
       });
       setSuccess(`账号 ${cleanId} 已保存并热加载`);
+      setEditingAccId(null);
       setId('');
       setDisplayName('');
       setEmailName('');
@@ -273,47 +314,79 @@ export function AccountsModal({ accounts, statuses, onUpsert, onDelete, onClose 
                 const st = statuses.find((s) => s.account === acc.id);
                 const info = statusLabel(st?.state ?? 'disconnected');
                 const tone = getAvatarTone(acc.email.address);
+                const accTone = getAccountTone(acc.id);
                 const isConfirming = confirmDeleteId === acc.id;
+                const isEditing = editingAccId === acc.id;
 
                 return (
                   <div
                     key={acc.id}
-                    className="rounded-xl border border-[var(--border)] bg-[var(--bg-canvas)] p-3"
+                    className={`rounded-xl border bg-[var(--bg-canvas)] p-3 transition ${
+                      isEditing
+                        ? 'border-[var(--accent)] ring-1 ring-[var(--accent)]/25'
+                        : 'border-[var(--border)] hover:border-[var(--border-strong)]'
+                    }`}
                   >
                     <div className="flex items-start gap-2.5">
-                      <div
-                        className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold"
-                        style={{ backgroundColor: tone.bg, color: tone.fg }}
-                        aria-hidden="true"
+                      <button
+                        type="button"
+                        onClick={() => selectAccountForEdit(acc)}
+                        className="flex min-w-0 flex-1 items-start gap-2.5 text-left"
                       >
-                        {getInitials(acc.display_name || acc.id)}
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
-                            {acc.id}
-                          </span>
-                          <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
-                            {acc.protocol}
-                          </span>
+                        <div
+                          className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold"
+                          style={{ backgroundColor: tone.bg, color: tone.fg }}
+                          aria-hidden="true"
+                        >
+                          {getInitials(acc.display_name || acc.id)}
                         </div>
-                        <div className="mt-0.5 truncate text-[11px] text-[var(--text-secondary)]">
-                          {acc.email.address}
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className="inline-flex items-center gap-1 truncate rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-semibold"
+                              style={{
+                                backgroundColor: accTone.bg,
+                                color: accTone.fg,
+                                borderColor: accTone.border,
+                              }}
+                            >
+                              <span
+                                className="h-1.5 w-1.5 shrink-0 rounded-full"
+                                style={{ backgroundColor: accTone.dot }}
+                                aria-hidden="true"
+                              />
+                              {acc.id}
+                            </span>
+                            <span className="truncate rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                              {acc.protocol}
+                            </span>
+                          </div>
+                          <div className="mt-1 truncate text-[11px] text-[var(--text-secondary)]">
+                            {acc.email.address}
+                          </div>
+                          <div className="mt-1 flex min-w-0 items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${info.dot}`} />
+                            <span className="shrink-0 whitespace-nowrap">{info.text}</span>
+                            {st?.last_error && (
+                              <span
+                                title={st.last_error}
+                                className="min-w-0 truncate text-[var(--danger)]"
+                              >
+                                ({st.last_error})
+                              </span>
+                            )}
+                          </div>
                         </div>
-                        <div className="mt-1.5 flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
-                          <span className={`h-1.5 w-1.5 rounded-full ${info.dot}`} />
-                          <span>{info.text}</span>
-                          {st?.last_error && (
-                            <span className="truncate text-[var(--danger)]">({st.last_error})</span>
-                          )}
-                        </div>
-                      </div>
+                      </button>
                       {!isConfirming && (
                         <button
                           type="button"
-                          onClick={() => setConfirmDeleteId(acc.id)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setConfirmDeleteId(acc.id);
+                          }}
                           aria-label={`移除账号 ${acc.id}`}
-                          className="rounded-lg p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
+                          className="shrink-0 rounded-lg p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
@@ -356,6 +429,21 @@ export function AccountsModal({ accounts, statuses, onUpsert, onDelete, onClose 
 
           {/* 右：新增 / 更新表单 */}
           <form onSubmit={handleSubmit} className="space-y-4 p-6 md:col-span-3">
+            {editingAccId && (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--accent)]/25 bg-[var(--accent-soft)] px-3 py-2 text-xs text-[var(--accent-text)]">
+                <span>
+                  正在编辑：<strong className="font-mono font-semibold">{editingAccId}</strong>
+                </span>
+                <button
+                  type="button"
+                  onClick={resetToNew}
+                  className="shrink-0 rounded px-2 py-0.5 font-medium hover:bg-black/5"
+                >
+                  新建账号
+                </button>
+              </div>
+            )}
+
             <div>
               <div className="mb-2 text-xs font-medium text-[var(--text-secondary)]">快速预设</div>
               <div className="flex flex-wrap gap-1.5">
@@ -563,7 +651,11 @@ export function AccountsModal({ accounts, statuses, onUpsert, onDelete, onClose 
                 type="password"
                 value={secret}
                 onChange={(e) => setSecret(e.target.value)}
-                placeholder="独立写入服务端 0600 文件，不写入 config.toml"
+                placeholder={
+                  isExistingId
+                    ? '留空则保留原凭证，填写则覆盖更新'
+                    : '独立写入服务端 0600 文件，不写入 config.toml'
+                }
                 className={`${INPUT_CLS} font-mono`}
               />
             </div>
@@ -608,7 +700,7 @@ export function AccountsModal({ accounts, statuses, onUpsert, onDelete, onClose 
                 disabled={busy}
                 className="rounded-lg bg-[var(--accent)] px-4 py-2 text-xs font-medium text-white shadow-xs transition hover:bg-[var(--accent-hover)] disabled:opacity-50"
               >
-                {busy ? '保存并连接中...' : '保存并立即接入'}
+                {busy ? '保存并连接中...' : isExistingId ? '保存更新' : '保存并立即接入'}
               </button>
             </div>
           </form>

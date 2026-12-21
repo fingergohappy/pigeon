@@ -95,3 +95,60 @@ export function getAvatarTone(seed: string): AvatarTone {
   }
   return AVATAR_TONES[Math.abs(hash) % AVATAR_TONES.length];
 }
+
+export interface AccountTone {
+  dot: string;
+  bg: string;
+  fg: string;
+  border: string;
+}
+
+const ACCOUNT_TONES: AccountTone[] = [
+  {
+    dot: 'light-dark(#2563eb, #60a5fa)',
+    bg: 'light-dark(rgba(37,99,235,0.09), rgba(59,130,246,0.18))',
+    fg: 'light-dark(#1d4ed8, #93c5fd)',
+    border: 'light-dark(rgba(37,99,235,0.22), rgba(96,165,250,0.32))',
+  },
+  {
+    dot: 'light-dark(#059669, #34d399)',
+    bg: 'light-dark(rgba(5,150,105,0.09), rgba(16,185,129,0.18))',
+    fg: 'light-dark(#047857, #6ee7b7)',
+    border: 'light-dark(rgba(5,150,105,0.22), rgba(52,211,153,0.32))',
+  },
+  {
+    dot: 'light-dark(#7c3aed, #a78bfa)',
+    bg: 'light-dark(rgba(124,58,237,0.09), rgba(139,92,246,0.2))',
+    fg: 'light-dark(#6d28d9, #c4b5fd)',
+    border: 'light-dark(rgba(124,58,237,0.22), rgba(167,139,250,0.32))',
+  },
+  {
+    dot: 'light-dark(#d97706, #fbbf24)',
+    bg: 'light-dark(rgba(217,119,6,0.10), rgba(245,158,11,0.18))',
+    fg: 'light-dark(#b45309, #fcd34d)',
+    border: 'light-dark(rgba(217,119,6,0.25), rgba(251,191,36,0.32))',
+  },
+  {
+    dot: 'light-dark(#e11d48, #fb7185)',
+    bg: 'light-dark(rgba(225,29,72,0.09), rgba(244,63,94,0.18))',
+    fg: 'light-dark(#be123c, #fda4af)',
+    border: 'light-dark(rgba(225,29,72,0.22), rgba(251,113,133,0.32))',
+  },
+  {
+    dot: 'light-dark(#0891b2, #22d3ee)',
+    bg: 'light-dark(rgba(8,145,178,0.09), rgba(6,182,212,0.18))',
+    fg: 'light-dark(#0e7490, #67e8f9)',
+    border: 'light-dark(rgba(8,145,178,0.22), rgba(34,211,238,0.32))',
+  },
+];
+
+/**
+ * 为每个邮箱账号分配固定可区分的专属色标（兼容浅色/深色模式）。
+ */
+export function getAccountTone(accountId: string): AccountTone {
+  let hash = 0;
+  for (let i = 0; i < accountId.length; i += 1) {
+    hash = (hash * 31 + accountId.charCodeAt(i)) | 0;
+  }
+  return ACCOUNT_TONES[Math.abs(hash) % ACCOUNT_TONES.length];
+}

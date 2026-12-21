@@ -29,7 +29,7 @@ import {
   type Folder,
   type MessageDetail,
 } from '../types';
-import { getAvatarTone, getInitials } from '../ui';
+import { getAccountTone, getAvatarTone, getInitials } from '../ui';
 
 interface Props {
   accountId: string;
@@ -226,6 +226,7 @@ export function MessagePane({
   const senderLabel = formatShortAddress(primarySender);
   const senderAvatarSeed = primarySender?.address || senderLabel;
   const tone = getAvatarTone(senderAvatarSeed);
+  const accTone = getAccountTone(accountId);
   const initials = getInitials(senderLabel);
 
   const handleMove = async (target: string) => {
@@ -460,7 +461,19 @@ export function MessagePane({
               <span className="rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
                 {currentFolderName}
               </span>
-              <span className="hidden rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--text-muted)] sm:inline">
+              <span
+                className="hidden items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-medium sm:inline-flex"
+                style={{
+                  backgroundColor: accTone.bg,
+                  color: accTone.fg,
+                  borderColor: accTone.border,
+                }}
+              >
+                <span
+                  className="h-1.5 w-1.5 rounded-full"
+                  style={{ backgroundColor: accTone.dot }}
+                  aria-hidden="true"
+                />
                 {accountId}
               </span>
             </div>
