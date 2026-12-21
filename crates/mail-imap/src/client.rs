@@ -702,6 +702,42 @@ impl MailBackend for ImapBackend {
         }
         res
     }
+
+    async fn delete_message(
+        &mut self,
+        folder: &FolderPath,
+        uid: MessageUid,
+    ) -> Result<(), MailError> {
+        let _ = self.ensure_connected().await?;
+        let Some(session) = self.session.as_mut() else {
+            return Err(MailError::Internal(
+                "imap session missing after connect".to_owned(),
+            ));
+        };
+        let selected = &mut self.selected_folder;
+        let res = match session {
+            ImapSession::Tls(s) => {
+                with_imap_timeout(
+                    IMAP_QUICK_TIMEOUT,
+                    "delete_message",
+                    delete_message_inner(s, selected, folder, uid),
+                )
+                .await
+            }
+            ImapSession::Plain(s) => {
+                with_imap_timeout(
+                    IMAP_QUICK_TIMEOUT,
+                    "delete_message",
+                    delete_message_inner(s, selected, folder, uid),
+                )
+                .await
+            }
+        };
+        if res.is_err() {
+            self.reset_session();
+        }
+        res
+    }
 }
 
 /// 按认证模式执行 `LOGIN` 或 `AUTHENTICATE XOAUTH2`（同时复用在 TLS 与 Plain 流上）。
@@ -1289,6 +1325,48 @@ where
         let query = format!("-FLAGS.SILENT ({})", remove_flags.join(" "));
         let _ = session
             .uid_store(&uid_str, &query)
+            .await
+            .map_err(imap_err)?
+            .try_collect::<Vec<_>>()
+            .await
+            .map_err(imap_err)?;
+    }
+    Ok(())
+}
+
+/// 泛型实现永久删除单封邮件（`\Deleted` + 优先 `UID EXPUNGE`，否则整箱 `EXPUNGE`）。
+async fn delete_message_inner<T>(
+    session: &mut Session<T>,
+    selected: &mut Option<(FolderPath, bool)>,
+    folder: &FolderPath,
+    uid: MessageUid,
+) -> Result<(), MailError>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    let caps = session.capabilities().await.map_err(imap_err)?;
+    ensure_selected(session, selected, folder, true).await?;
+
+    let uid_str = uid.to_string();
+    let _ = session
+        .uid_store(&uid_str, "+FLAGS.SILENT (\\Deleted)")
+        .await
+        .map_err(imap_err)?
+        .try_collect::<Vec<_>>()
+        .await
+        .map_err(imap_err)?;
+
+    if caps.has_str("UIDPLUS") {
+        let _ = session
+            .uid_expunge(&uid_str)
+            .await
+            .map_err(imap_err)?
+            .try_collect::<Vec<_>>()
+            .await
+            .map_err(imap_err)?;
+    } else {
+        let _ = session
+            .expunge()
             .await
             .map_err(imap_err)?
             .try_collect::<Vec<_>>()

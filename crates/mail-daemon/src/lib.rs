@@ -922,6 +922,7 @@ var = "PIGEON_TEST_UNUSED_VAR"
             Request::SaveDraft {
                 account: acc_id.clone(),
                 folder: None,
+                replace_uid: None,
                 message: Box::new(draft),
             },
         )
@@ -2402,6 +2403,312 @@ var = "PW"
                 && d.text_body.as_deref() == Some("Invoice body cached in INBOX")
         ));
         assert_eq!(fetch_calls.load(Ordering::SeqCst), 0);
+
+        handle.shutdown();
+        handle.wait().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn draft_supports_incomplete_content_replace_uid_and_delete() {
+        use mail_core::MailBackend;
+        use std::collections::HashMap;
+        use std::future::Future;
+        use std::sync::{Arc, Mutex};
+
+        struct DraftBackend {
+            next_uid: u32,
+            drafts_folder: FolderPath,
+            saved: Arc<Mutex<Vec<(u32, OutgoingMessage)>>>,
+            deleted: Arc<Mutex<Vec<(FolderPath, u32)>>>,
+        }
+
+        impl MailBackend for DraftBackend {
+            fn list_folders(
+                &mut self,
+            ) -> impl Future<Output = Result<Vec<mail_core::Folder>, MailError>> + Send
+            {
+                std::future::ready(Ok(Vec::new()))
+            }
+
+            fn fetch_summaries(
+                &mut self,
+                _folder: &FolderPath,
+                _limit: u32,
+                _offset: u32,
+            ) -> impl Future<Output = Result<Vec<MessageSummary>, MailError>> + Send {
+                std::future::ready(Ok(Vec::new()))
+            }
+
+            fn fetch_message(
+                &mut self,
+                folder: &FolderPath,
+                uid: MessageUid,
+            ) -> impl Future<Output = Result<MessageDetail, MailError>> + Send {
+                std::future::ready(Err(MailError::MessageNotFound {
+                    folder: folder.clone(),
+                    uid,
+                }))
+            }
+
+            fn save_draft(
+                &mut self,
+                folder: Option<&FolderPath>,
+                message: &OutgoingMessage,
+            ) -> impl Future<Output = Result<(FolderPath, MessageUid), MailError>> + Send
+            {
+                let target = folder
+                    .cloned()
+                    .unwrap_or_else(|| self.drafts_folder.clone());
+                let uid = self.next_uid;
+                self.next_uid += 1;
+                self.saved.lock().unwrap().push((uid, message.clone()));
+                std::future::ready(Ok((target, MessageUid::new(uid).unwrap())))
+            }
+
+            fn move_message(
+                &mut self,
+                _from: &FolderPath,
+                _uid: MessageUid,
+                _to: &FolderPath,
+            ) -> impl Future<Output = Result<Option<MessageUid>, MailError>> + Send {
+                std::future::ready(Ok(None))
+            }
+
+            fn append_message(
+                &mut self,
+                _folder: Option<&FolderPath>,
+                _raw_rfc5322: &[u8],
+            ) -> impl Future<Output = Result<(FolderPath, MessageUid), MailError>> + Send
+            {
+                std::future::ready(Err(MailError::Internal("unused".to_owned())))
+            }
+
+            fn sync_folder(
+                &mut self,
+                folder: &FolderPath,
+                _cursor: Option<&mail_core::SyncCursor>,
+            ) -> impl Future<Output = Result<mail_core::SyncReport, MailError>> + Send {
+                std::future::ready(Ok(mail_core::SyncReport {
+                    folder: folder.clone(),
+                    new_messages: Vec::new(),
+                    uid_validity_reset: false,
+                    cursor: mail_core::SyncCursor {
+                        folder: folder.clone(),
+                        uid_validity: mail_core::UidValidity::new(1).unwrap(),
+                        uid_next: MessageUid::new(1).unwrap(),
+                        highest_modseq: None,
+                    },
+                }))
+            }
+
+            fn idle_once(
+                &mut self,
+                _folder: &FolderPath,
+                _timeout: std::time::Duration,
+            ) -> impl Future<Output = Result<mail_core::IdleWakeup, MailError>> + Send {
+                std::future::ready(Ok(mail_core::IdleWakeup::Timeout))
+            }
+
+            fn noop(&mut self) -> impl Future<Output = Result<(), MailError>> + Send {
+                std::future::ready(Ok(()))
+            }
+
+            fn search_messages(
+                &mut self,
+                _folder: &FolderPath,
+                _query: &str,
+                _limit: u32,
+            ) -> impl Future<Output = Result<Vec<MessageSummary>, MailError>> + Send {
+                std::future::ready(Ok(Vec::new()))
+            }
+
+            fn delete_message(
+                &mut self,
+                folder: &FolderPath,
+                uid: MessageUid,
+            ) -> impl Future<Output = Result<(), MailError>> + Send {
+                self.deleted
+                    .lock()
+                    .unwrap()
+                    .push((folder.clone(), uid.get()));
+                std::future::ready(Ok(()))
+            }
+        }
+
+        let acc_id = AccountId::new("drafttest").unwrap();
+        let drafts = FolderPath::new("Drafts").unwrap();
+        let saved = Arc::new(Mutex::new(Vec::new()));
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let sock = temp_socket_path("draft-lifecycle");
+        let _ = fs::remove_file(&sock);
+
+        let backend = DraftBackend {
+            next_uid: 10,
+            drafts_folder: drafts.clone(),
+            saved: Arc::clone(&saved),
+            deleted: Arc::clone(&deleted),
+        };
+        let handle = start_with_registry(DaemonConfig::in_memory(sock.clone()), {
+            let acc_id = acc_id.clone();
+            move |store, event_bus, shutdown, tracker| {
+                let actor = spawn_account_actor_with_options(
+                    acc_id.clone(),
+                    backend,
+                    store.clone(),
+                    event_bus.clone(),
+                    shutdown.clone(),
+                    tracker,
+                    ActorOptions::default(),
+                );
+                let mut map = HashMap::new();
+                map.insert(acc_id, actor);
+                ActorRegistry::new(map, Vec::new())
+            }
+        })
+        .await
+        .unwrap();
+
+        let store = handle.store();
+        store
+            .upsert_account(AccountSummary {
+                id: acc_id.clone(),
+                display_name: "Draft Test".to_owned(),
+                email: EmailAddress::address_only("me@example.com").unwrap(),
+                protocol: ProtocolKind::ImapSmtp,
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_folder(
+                acc_id.clone(),
+                mail_core::Folder {
+                    path: drafts.clone(),
+                    name: "Drafts".to_owned(),
+                    special_use: Some(mail_core::SpecialUse::Drafts),
+                    delimiter: Some('/'),
+                    selectable: true,
+                    unread_count: None,
+                    total_count: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        // 1. 允许保存无收件人、无主题的半成品草稿（返回 UID 10）
+        let incomplete = OutgoingMessage {
+            from: None,
+            to: vec![],
+            cc: vec![],
+            bcc: vec![],
+            subject: String::new(),
+            text_body: Some("half written".to_owned()),
+            html_body: None,
+            in_reply_to: None,
+            references: vec![],
+            attachments: vec![],
+            save_to: None,
+        };
+        let r1 = send_request(
+            &sock,
+            1,
+            Request::SaveDraft {
+                account: acc_id.clone(),
+                folder: None,
+                replace_uid: None,
+                message: Box::new(incomplete),
+            },
+        )
+        .await;
+        assert!(matches!(
+            r1.result,
+            ResponseResult::Ok {
+                data: Response::DraftSaved { uid, .. }
+            } if uid.get() == 10
+        ));
+
+        // 把 UID 10 放入本地缓存，验证 replace_uid 会同时清理远端和 SQLite
+        store
+            .upsert_message_summaries(
+                acc_id.clone(),
+                vec![MessageSummary {
+                    folder: drafts.clone(),
+                    uid: MessageUid::new(10).unwrap(),
+                    message_id: None,
+                    subject: String::new(),
+                    from: vec![EmailAddress::address_only("me@example.com").unwrap()],
+                    to: vec![],
+                    date: None,
+                    flags: vec![],
+                    has_attachments: false,
+                    size_bytes: 64,
+                    preview: Some("half written".to_owned()),
+                }],
+            )
+            .await
+            .unwrap();
+
+        // 2. 指定 replace_uid = 10 保存新版草稿（UID 11），旧草稿 10 应被自动删除
+        let updated = OutgoingMessage {
+            from: None,
+            to: vec![EmailAddress::address_only("bob@example.com").unwrap()],
+            cc: vec![],
+            bcc: vec![],
+            subject: "Updated Draft".to_owned(),
+            text_body: Some("full draft".to_owned()),
+            html_body: None,
+            in_reply_to: None,
+            references: vec![],
+            attachments: vec![],
+            save_to: None,
+        };
+        let r2 = send_request(
+            &sock,
+            2,
+            Request::SaveDraft {
+                account: acc_id.clone(),
+                folder: None,
+                replace_uid: Some(MessageUid::new(10).unwrap()),
+                message: Box::new(updated),
+            },
+        )
+        .await;
+        assert!(matches!(
+            r2.result,
+            ResponseResult::Ok {
+                data: Response::DraftSaved { uid, .. }
+            } if uid.get() == 11
+        ));
+        assert_eq!(*deleted.lock().unwrap(), vec![(drafts.clone(), 10)]);
+        assert!(
+            store
+                .get_message(acc_id.clone(), drafts.clone(), MessageUid::new(10).unwrap())
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 3. 显式 DeleteMessage 删除 UID 11
+        let r3 = send_request(
+            &sock,
+            3,
+            Request::DeleteMessage {
+                account: acc_id,
+                folder: drafts.clone(),
+                uid: MessageUid::new(11).unwrap(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            r3.result,
+            ResponseResult::Ok {
+                data: Response::MessageDeleted { uid, .. }
+            } if uid.get() == 11
+        ));
+        assert_eq!(
+            *deleted.lock().unwrap(),
+            vec![(drafts.clone(), 10), (drafts, 11)]
+        );
 
         handle.shutdown();
         handle.wait().await.unwrap();

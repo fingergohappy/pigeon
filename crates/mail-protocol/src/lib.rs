@@ -156,6 +156,7 @@ mod tests {
         let big_payload = Request::SaveDraft {
             account: AccountId::new("work").unwrap(),
             folder: None,
+            replace_uid: None,
             message: Box::new(mail_core::OutgoingMessage {
                 from: None,
                 to: vec![],

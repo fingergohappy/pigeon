@@ -80,8 +80,14 @@ enum ActorCommand {
     },
     SaveDraft {
         folder: Option<FolderPath>,
+        replace_uid: Option<MessageUid>,
         message: Box<OutgoingMessage>,
         reply: oneshot::Sender<Result<(FolderPath, MessageUid), MailError>>,
+    },
+    DeleteMessage {
+        folder: FolderPath,
+        uid: MessageUid,
+        reply: oneshot::Sender<Result<(), MailError>>,
     },
     MoveMessage {
         from: FolderPath,
@@ -162,19 +168,33 @@ impl AccountHandle {
         self.recv_reply(rx).await
     }
 
-    /// 请求远端原位写入标准草稿（带 `\Draft \Seen` 标记）。
+    /// 请求远端原位写入标准草稿（带 `\Draft \Seen` 标记）；若指定 `replace_uid`，保存成功后自动删除旧草稿。
     pub async fn save_draft(
         &self,
         folder: Option<FolderPath>,
         message: OutgoingMessage,
+        replace_uid: Option<MessageUid>,
     ) -> Result<(FolderPath, MessageUid), MailError> {
         let (reply, rx) = oneshot::channel();
         self.send_cmd(ActorCommand::SaveDraft {
             folder,
+            replace_uid,
             message: Box::new(message),
             reply,
         })
         .await?;
+        self.recv_reply(rx).await
+    }
+
+    /// 请求远端永久删除指定目录中的单封邮件（并同步清理本地缓存）。
+    pub async fn delete_message(
+        &self,
+        folder: FolderPath,
+        uid: MessageUid,
+    ) -> Result<(), MailError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(ActorCommand::DeleteMessage { folder, uid, reply })
+            .await?;
         self.recv_reply(rx).await
     }
 
@@ -824,10 +844,49 @@ async fn execute_command<B: MailBackend>(
         }
         ActorCommand::SaveDraft {
             folder,
+            replace_uid,
             message,
             reply,
         } => {
             let res = backend.save_draft(folder.as_ref(), &message).await;
+            if let Ok((ref saved_folder, new_uid)) = res
+                && let Some(old_uid) = replace_uid
+                && old_uid != new_uid
+            {
+                if let Err(err) = backend.delete_message(saved_folder, old_uid).await {
+                    warn!(
+                        account = %account_id,
+                        folder = %saved_folder,
+                        old_uid = %old_uid,
+                        new_uid = %new_uid,
+                        error = %err,
+                        "failed to remove previous draft revision on remote"
+                    );
+                }
+                if let Err(err) = store
+                    .delete_message(account_id.clone(), saved_folder.clone(), old_uid)
+                    .await
+                {
+                    warn!(
+                        account = %account_id,
+                        folder = %saved_folder,
+                        old_uid = %old_uid,
+                        error = %err,
+                        "failed to remove previous draft revision from local cache"
+                    );
+                }
+            }
+            let err = res.as_ref().err().map(ToString::to_string);
+            let _ = reply.send(res);
+            err
+        }
+        ActorCommand::DeleteMessage { folder, uid, reply } => {
+            let res = backend.delete_message(&folder, uid).await;
+            if res.is_ok()
+                && let Err(err) = store.delete_message(account_id.clone(), folder, uid).await
+            {
+                warn!(account = %account_id, uid = %uid, error = %err, "failed to delete message from local cache");
+            }
             let err = res.as_ref().err().map(ToString::to_string);
             let _ = reply.send(res);
             err

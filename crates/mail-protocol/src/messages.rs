@@ -120,8 +120,20 @@ pub enum Request {
         account: AccountId,
         /// 可选覆盖目录（缺省时由 RFC 6154 自动发现 `\Drafts`）。
         folder: Option<FolderPath>,
+        /// 可选需要替换删除的旧草稿 UID（保存新草稿成功后自动移除旧版本）。
+        #[serde(default)]
+        replace_uid: Option<MessageUid>,
         /// 草稿内容。
         message: Box<OutgoingMessage>,
+    },
+    /// 永久删除指定目录中的单封邮件（主要用于丢弃或替换草稿）。
+    DeleteMessage {
+        /// 目标账号。
+        account: AccountId,
+        /// 所在目录。
+        folder: FolderPath,
+        /// 邮件 UID。
+        uid: MessageUid,
     },
     /// 将发信任务提交到 Outbox（强制携带幂等键防重发）。
     SendMessage {
@@ -286,6 +298,13 @@ pub enum Response {
     },
     /// 邮件标记已更新。
     FlagsUpdated {
+        /// 所在目录。
+        folder: FolderPath,
+        /// 邮件 UID。
+        uid: MessageUid,
+    },
+    /// 邮件已永久删除。
+    MessageDeleted {
         /// 所在目录。
         folder: FolderPath,
         /// 邮件 UID。

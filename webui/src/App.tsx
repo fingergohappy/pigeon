@@ -898,14 +898,56 @@ export default function App() {
     save_to: null,
   });
 
-  const handleSaveDraft = async (accountId: string, payload: DraftPayload) => {
+  const handleSaveDraft = async (
+    accountId: string,
+    payload: DraftPayload,
+    options?: { folder?: string | null; replaceUid?: number | null; silent?: boolean },
+  ): Promise<{ folder: string; uid: number }> => {
     const res = await rpcCall<{ folder: string; uid: number }>(activeProfile, 'save_draft', {
       account: accountId,
-      folder: null,
+      folder: options?.folder ?? null,
+      replace_uid: options?.replaceUid ?? null,
       message: buildOutgoing(payload),
     });
-    showToast(`草稿已保存到 ${res.folder}`);
+    if (options?.replaceUid) {
+      const oldFolder = options.folder ?? res.folder;
+      detailCacheRef.current.delete(`${accountId}:${oldFolder}:${options.replaceUid}`);
+    }
+    if (!options?.silent) {
+      showToast(`草稿已保存到 ${res.folder}`);
+    }
     if (view === 'drafts') void loadList({ append: false });
+    return res;
+  };
+
+  const handleDeleteDraft = async (
+    accountId: string,
+    folder: string,
+    uid: number,
+    silent?: boolean,
+  ): Promise<void> => {
+    await rpcCall(activeProfile, 'delete_message', {
+      account: accountId,
+      folder,
+      uid,
+    });
+    detailCacheRef.current.delete(`${accountId}:${folder}:${uid}`);
+    setMessages((prev) =>
+      prev.filter((m) => !(m.accountId === accountId && m.folder === folder && m.uid === uid)),
+    );
+    if (
+      selectedAccountId === accountId &&
+      (selectedDetail?.summary.folder === folder && selectedDetail?.summary.uid === uid ||
+        selectedSummary?.folder === folder && selectedSummary?.uid === uid)
+    ) {
+      detailReqSeqRef.current++;
+      setSelectedSummary(null);
+      setSelectedDetail(null);
+      setLoadingDetail(false);
+    }
+    if (!silent) {
+      showToast('草稿已丢弃');
+    }
   };
 
   const handleSend = async (
@@ -1945,6 +1987,7 @@ export default function App() {
           forwardOf={forwardTarget}
           editDraft={editDraftTarget}
           onSaveDraft={handleSaveDraft}
+          onDeleteDraft={handleDeleteDraft}
           onSend={handleSend}
           onClose={() => setComposeOpen(false)}
         />

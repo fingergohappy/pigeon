@@ -928,6 +928,7 @@ pub(crate) async fn dispatch_request(
         Request::SaveDraft {
             account,
             folder,
+            replace_uid,
             message,
         } => {
             let actor = state
@@ -935,18 +936,30 @@ pub(crate) async fn dispatch_request(
                 .get(&account)
                 .ok_or(MailError::AccountNotFound(account));
             match actor {
-                Ok(handle) => {
-                    handle
-                        .save_draft(folder, *message)
-                        .await
-                        .map(|(saved_folder, uid)| Response::DraftSaved {
-                            folder: saved_folder,
-                            uid,
-                        })
-                }
+                Ok(handle) => handle.save_draft(folder, *message, replace_uid).await.map(
+                    |(saved_folder, uid)| Response::DraftSaved {
+                        folder: saved_folder,
+                        uid,
+                    },
+                ),
                 Err(err) => Err(err),
             }
         }
+        Request::DeleteMessage {
+            account,
+            folder,
+            uid,
+        } => match state.actors.get(&account) {
+            Some(handle) => handle
+                .delete_message(folder.clone(), uid)
+                .await
+                .map(|()| Response::MessageDeleted { folder, uid }),
+            None => state
+                .store
+                .delete_message(account, folder.clone(), uid)
+                .await
+                .map(|_| Response::MessageDeleted { folder, uid }),
+        },
         Request::MoveMessage {
             account,
             from,
@@ -1209,6 +1222,7 @@ const fn request_name(req: &Request) -> &'static str {
         Request::ListMessages { .. } => "list_messages",
         Request::ReadMessage { .. } => "read_message",
         Request::SaveDraft { .. } => "save_draft",
+        Request::DeleteMessage { .. } => "delete_message",
         Request::SendMessage { .. } => "send_message",
         Request::MoveMessage { .. } => "move_message",
         Request::SetFlags { .. } => "set_flags",

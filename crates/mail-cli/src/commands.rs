@@ -286,6 +286,7 @@ pub async fn execute(target: ClientTarget, json: bool, cmd: ClientCommand) -> Re
             let req = Request::SaveDraft {
                 account: AccountId::new(account)?,
                 folder: folder.map(FolderPath::new).transpose()?,
+                replace_uid: None,
                 message: Box::new(msg),
             };
             print_response(&client.request(req).await?, json)
@@ -547,6 +548,9 @@ fn print_response(resp: &Response, json: bool) -> Result<(), CliError> {
         }
         Response::FlagsUpdated { folder, uid } => {
             writeln!(stdout, "flags updated: {folder} uid={uid}")?;
+        }
+        Response::MessageDeleted { folder, uid } => {
+            writeln!(stdout, "deleted: {folder} uid={uid}")?;
         }
         Response::SendQueued {
             outbox_id,

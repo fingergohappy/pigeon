@@ -412,6 +412,24 @@ impl MailStore {
         })
     }
 
+    /// 从本地缓存删除单封邮件（自动通过触发器同步 FTS5 索引）。
+    pub fn delete_message(
+        &self,
+        account_id: &AccountId,
+        folder: &FolderPath,
+        uid: MessageUid,
+    ) -> Result<bool, MailError> {
+        let affected = self
+            .conn
+            .execute(
+                "DELETE FROM messages
+                 WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3",
+                params![account_id.as_str(), folder.as_str(), i64::from(uid.get())],
+            )
+            .map_err(|err| storage_err("delete_message", err))?;
+        Ok(affected > 0)
+    }
+
     /// 按 UID 倒序分页列出指定目录下的邮件摘要。
     pub fn list_messages(
         &self,

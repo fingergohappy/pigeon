@@ -138,6 +138,17 @@ pub trait MailBackend: Send {
     ) -> impl Future<Output = Result<(), MailError>> + Send {
         std::future::ready(Ok(()))
     }
+
+    /// 永久删除指定目录中的单封邮件（如替换旧草稿、丢弃草稿）。
+    ///
+    /// 默认为空操作，供只读/内存测试后端直接继承。
+    fn delete_message(
+        &mut self,
+        _folder: &FolderPath,
+        _uid: MessageUid,
+    ) -> impl Future<Output = Result<(), MailError>> + Send {
+        std::future::ready(Ok(()))
+    }
 }
 
 /// 邮件外发传输层统一异步抽象（SMTP / Gmail API / JMAP）。

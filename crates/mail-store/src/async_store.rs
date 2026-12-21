@@ -169,6 +169,17 @@ impl AsyncMailStore {
             .await
     }
 
+    /// 从本地缓存删除单封邮件。
+    pub async fn delete_message(
+        &self,
+        account_id: AccountId,
+        folder: FolderPath,
+        uid: MessageUid,
+    ) -> Result<bool, MailError> {
+        self.call(move |store| store.delete_message(&account_id, &folder, uid))
+            .await
+    }
+
     /// 分页列出指定目录下的邮件摘要。
     pub async fn list_messages(
         &self,
