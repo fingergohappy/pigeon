@@ -16,6 +16,7 @@ import {
   RefreshCw,
   Search,
   Send,
+  Settings,
   Star,
   Sun,
   Trash2,
@@ -36,6 +37,7 @@ import { ComposeModal, type DraftPayload } from './components/ComposeModal';
 import { ConnectionModal } from './components/ConnectionModal';
 import { MessagePane } from './components/MessagePane';
 import { OutboxView } from './components/OutboxView';
+import { SettingsModal } from './components/SettingsModal';
 import {
   formatDateShort,
   formatShortAddress,
@@ -51,7 +53,17 @@ import {
   type ServerProfile,
   type SpecialUse,
 } from './types';
-import { applyTheme, getAvatarTone, getInitials, loadTheme, saveTheme, type ThemeMode } from './ui';
+import {
+  applyTheme,
+  getAvatarTone,
+  getInitials,
+  loadPrefs,
+  loadTheme,
+  savePrefs,
+  saveTheme,
+  type ThemeMode,
+  type UserPreferences,
+} from './ui';
 
 const PAGE_SIZE = 25;
 const ALL_ACCOUNTS = '__all__';
@@ -133,6 +145,7 @@ function ListSkeleton() {
 
 export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => loadTheme());
+  const [prefs, setPrefs] = useState<UserPreferences>(() => loadPrefs());
   const [profiles, setProfiles] = useState<ServerProfile[]>(() => loadProfiles());
   const [activeProfileId, setActiveProfileId] = useState<string>(() =>
     loadActiveProfileId(loadProfiles()),
@@ -144,6 +157,7 @@ export default function App() {
 
   const [showConnModal, setShowConnModal] = useState(false);
   const [showAccountsModal, setShowAccountsModal] = useState(false);
+  const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [status, setStatus] = useState<DaemonStatus | null>(null);
   const [sseState, setSseState] = useState<SseState>('closed');
   const [authError, setAuthError] = useState<string | null>(null);
@@ -197,6 +211,10 @@ export default function App() {
     applyTheme(theme);
     saveTheme(theme);
   }, [theme]);
+
+  useEffect(() => {
+    savePrefs(prefs);
+  }, [prefs]);
 
   const toggleTheme = () => {
     setTheme((prev) => {
@@ -498,7 +516,7 @@ export default function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
-      if (composeOpen || showAccountsModal || showConnModal) return;
+      if (composeOpen || showAccountsModal || showConnModal || showSettingsModal) return;
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName.toLowerCase();
       if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) {
@@ -547,6 +565,7 @@ export default function App() {
     composeOpen,
     showAccountsModal,
     showConnModal,
+    showSettingsModal,
     accounts,
     isUnified,
     activeAccount,
@@ -556,6 +575,17 @@ export default function App() {
     messages,
     openMessage,
   ]);
+
+  const handleTrustSender = (address: string) => {
+    const addr = address.trim().toLowerCase();
+    if (!addr) return;
+    setPrefs((prev) =>
+      prev.trustedSenders.includes(addr)
+        ? prev
+        : { ...prev, trustedSenders: [...prev.trustedSenders, addr] },
+    );
+    showToast(`已信任 ${addr}，以后自动加载图片`);
+  };
 
   const handleSaveProfiles = (next: ServerProfile[], nextActiveId: string) => {
     setProfiles(next);
@@ -907,15 +937,26 @@ export default function App() {
               />
               <span className="truncate font-medium">{activeProfile.name}</span>
             </button>
-            <button
-              type="button"
-              onClick={toggleTheme}
-              aria-label="切换浅色/深色主题"
-              title={isDarkEffective ? '切换为浅色模式' : '切换为深色模式'}
-              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            >
-              {isDarkEffective ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-            </button>
+            <div className="flex shrink-0 items-center gap-0.5">
+              <button
+                type="button"
+                onClick={() => setShowSettingsModal(true)}
+                aria-label="偏好设置"
+                title="偏好设置"
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <Settings className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={toggleTheme}
+                aria-label="切换浅色/深色主题"
+                title={isDarkEffective ? '切换为浅色模式' : '切换为深色模式'}
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                {isDarkEffective ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+              </button>
+            </div>
           </div>
         </aside>
 
@@ -1219,6 +1260,10 @@ export default function App() {
                     ?.special_use === 'drafts',
                 )
               }
+              autoLoadImages={prefs.autoLoadImages}
+              trustedSenders={prefs.trustedSenders}
+              onTrustSender={handleTrustSender}
+              onOpenSettings={() => setShowSettingsModal(true)}
               onReply={(accId, detail) => {
                 setComposeAccountId(accId);
                 setEditDraftTarget(null);
@@ -1267,6 +1312,16 @@ export default function App() {
           onUpsert={handleUpsertAccount}
           onDelete={handleDeleteAccount}
           onClose={() => setShowAccountsModal(false)}
+        />
+      )}
+
+      {showSettingsModal && (
+        <SettingsModal
+          theme={theme}
+          prefs={prefs}
+          onChangeTheme={setTheme}
+          onChangePrefs={setPrefs}
+          onClose={() => setShowSettingsModal(false)}
         />
       )}
 

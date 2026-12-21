@@ -1,6 +1,44 @@
 export type ThemeMode = 'light' | 'dark' | 'system';
 
 const THEME_STORAGE_KEY = 'pigeon.theme.v1';
+const PREFS_STORAGE_KEY = 'pigeon.prefs.v1';
+
+export interface UserPreferences {
+  autoLoadImages: boolean;
+  trustedSenders: string[];
+}
+
+export function loadPrefs(): UserPreferences {
+  try {
+    const raw = localStorage.getItem(PREFS_STORAGE_KEY);
+    if (!raw) return { autoLoadImages: false, trustedSenders: [] };
+    const parsed = JSON.parse(raw) as Partial<UserPreferences>;
+    const normalized = Array.isArray(parsed.trustedSenders)
+      ? Array.from(
+          new Set(
+            parsed.trustedSenders
+              .filter((s): s is string => typeof s === 'string')
+              .map((s) => s.trim().toLowerCase())
+              .filter(Boolean),
+          ),
+        )
+      : [];
+    return {
+      autoLoadImages: Boolean(parsed.autoLoadImages),
+      trustedSenders: normalized,
+    };
+  } catch {
+    return { autoLoadImages: false, trustedSenders: [] };
+  }
+}
+
+export function savePrefs(prefs: UserPreferences): void {
+  try {
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export function loadTheme(): ThemeMode {
   try {

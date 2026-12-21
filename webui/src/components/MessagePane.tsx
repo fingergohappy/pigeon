@@ -32,6 +32,10 @@ interface Props {
   loading: boolean;
   folders: Folder[];
   isDraft?: boolean;
+  autoLoadImages: boolean;
+  trustedSenders: string[];
+  onTrustSender: (address: string) => void;
+  onOpenSettings: () => void;
   onReply: (accountId: string, detail: MessageDetail) => void;
   onEditDraft?: (accountId: string, detail: MessageDetail) => void;
   onMove: (accountId: string, detail: MessageDetail, targetFolder: string) => Promise<void>;
@@ -105,6 +109,10 @@ export function MessagePane({
   loading,
   folders,
   isDraft = false,
+  autoLoadImages,
+  trustedSenders,
+  onTrustSender,
+  onOpenSettings,
   onReply,
   onEditDraft,
   onMove,
@@ -114,7 +122,10 @@ export function MessagePane({
   const [allowedImageKey, setAllowedImageKey] = useState<string | null>(null);
 
   const msgKey = detail ? `${accountId}:${detail.summary.folder}:${detail.summary.uid}` : '';
-  const allowImages = Boolean(msgKey && allowedImageKey === msgKey);
+  const senderAddr = detail?.summary.from[0]?.address?.trim().toLowerCase() ?? '';
+  const isTrustedSender = Boolean(senderAddr && trustedSenders.includes(senderAddr));
+  const allowImages =
+    autoLoadImages || isTrustedSender || Boolean(msgKey && allowedImageKey === msgKey);
 
   const sanitized = useMemo(() => {
     if (!detail?.html_body) return null;
@@ -249,6 +260,22 @@ export function MessagePane({
                 className="shrink-0 rounded-md px-1.5 py-0.5 font-semibold underline decoration-current/40 underline-offset-2 transition hover:bg-black/5"
               >
                 显示图片
+              </button>
+              {senderAddr && (
+                <button
+                  type="button"
+                  onClick={() => onTrustSender(senderAddr)}
+                  className="shrink-0 rounded-md px-1.5 py-0.5 font-medium underline decoration-current/35 underline-offset-2 transition hover:bg-black/5"
+                >
+                  信任发件人
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                className="shrink-0 rounded-md px-1.5 py-0.5 font-medium opacity-85 transition hover:bg-black/5 hover:opacity-100"
+              >
+                设置
               </button>
             </div>
           )}
