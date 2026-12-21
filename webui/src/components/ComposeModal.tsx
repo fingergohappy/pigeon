@@ -7,6 +7,7 @@ interface Props {
   accounts: AccountSummary[];
   defaultAccountId: string;
   replyTo?: MessageDetail | null;
+  forwardOf?: MessageDetail | null;
   editDraft?: MessageDetail | null;
   onSaveDraft: (accountId: string, payload: DraftPayload) => Promise<void>;
   onSend: (
@@ -36,6 +37,7 @@ export function ComposeModal({
   accounts,
   defaultAccountId,
   replyTo,
+  forwardOf,
   editDraft,
   onSaveDraft,
   onSend,
@@ -50,31 +52,49 @@ export function ComposeModal({
 
   const initialTo = editDraft
     ? editDraft.summary.to.map((a) => a.address).join(', ')
-    : replyTo
-      ? replyTo.summary.from.map((a) => a.address).join(', ')
-      : '';
+    : forwardOf
+      ? ''
+      : replyTo
+        ? replyTo.summary.from.map((a) => a.address).join(', ')
+        : '';
   const initialCc = editDraft ? editDraft.cc.map((a) => a.address).join(', ') : '';
   const initialSubject = editDraft
     ? editDraft.summary.subject
-    : replyTo
-      ? replyTo.summary.subject.toLowerCase().startsWith('re:')
-        ? replyTo.summary.subject
-        : `Re: ${replyTo.summary.subject}`
-      : '';
+    : forwardOf
+      ? forwardOf.summary.subject.toLowerCase().startsWith('fwd:')
+        ? forwardOf.summary.subject
+        : `Fwd: ${forwardOf.summary.subject}`
+      : replyTo
+        ? replyTo.summary.subject.toLowerCase().startsWith('re:')
+          ? replyTo.summary.subject
+          : `Re: ${replyTo.summary.subject}`
+        : '';
   const initialBody = editDraft
     ? editDraft.text_body ?? ''
-    : replyTo?.text_body
-      ? `\n\n> ${replyTo.text_body.trim().replace(/\r?\n/g, '\n> ')}`
-      : '';
+    : forwardOf
+      ? `\n\n---------- 转发邮件 ----------\n发件人: ${forwardOf.summary.from
+          .map((a) => (a.name ? `${a.name} <${a.address}>` : a.address))
+          .join(', ')}\n时间: ${forwardOf.summary.date ?? '-'}\n主题: ${
+          forwardOf.summary.subject
+        }\n\n${forwardOf.text_body ?? ''}`
+      : replyTo?.text_body
+        ? `\n\n> ${replyTo.text_body.trim().replace(/\r?\n/g, '\n> ')}`
+        : '';
   const refs = editDraft
     ? editDraft.references
-    : replyTo
-      ? [
-          ...replyTo.references,
-          ...(replyTo.summary.message_id ? [replyTo.summary.message_id] : []),
-        ]
-      : [];
-  const inReplyTo = editDraft ? editDraft.in_reply_to : replyTo?.summary.message_id ?? null;
+    : forwardOf
+      ? []
+      : replyTo
+        ? [
+            ...replyTo.references,
+            ...(replyTo.summary.message_id ? [replyTo.summary.message_id] : []),
+          ]
+        : [];
+  const inReplyTo = editDraft
+    ? editDraft.in_reply_to
+    : forwardOf
+      ? null
+      : replyTo?.summary.message_id ?? null;
 
   const [accountId, setAccountId] = useState(defaultAccountId || accounts[0]?.id || '');
   const [to, setTo] = useState(initialTo);
@@ -150,7 +170,13 @@ export function ComposeModal({
     }
   };
 
-  const title = editDraft ? '编辑草稿' : replyTo ? '回复邮件' : '新建邮件';
+  const title = editDraft
+    ? '编辑草稿'
+    : forwardOf
+      ? '转发邮件'
+      : replyTo
+        ? '回复邮件'
+        : '新建邮件';
 
   return (
     <ModalDialog open onClose={onClose} labelledBy={titleId} maxWidthClass="max-w-2xl">
@@ -201,7 +227,7 @@ export function ComposeModal({
             </label>
             <input
               id={toId}
-              autoFocus={!replyTo && !editDraft}
+              autoFocus={Boolean(forwardOf) || (!replyTo && !editDraft)}
               value={to}
               onChange={(e) => setTo(e.target.value)}
               placeholder="bob@example.com（多个用逗号分隔）"
@@ -241,7 +267,7 @@ export function ComposeModal({
             </label>
             <textarea
               id={bodyId}
-              autoFocus={Boolean(replyTo || editDraft)}
+              autoFocus={Boolean(!forwardOf && (replyTo || editDraft))}
               value={textBody}
               onChange={(e) => setTextBody(e.target.value)}
               onKeyDown={handleBodyKeyDown}

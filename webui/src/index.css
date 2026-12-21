@@ -284,3 +284,39 @@ dialog.pigeon-dialog[open] {
     background-position: -100% 0;
   }
 }
+
+/* Thin indeterminate progress bar when refreshing an existing list */
+@keyframes pigeon-progress {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(350%);
+  }
+}
+
+.progress-indeterminate {
+  position: relative;
+  height: 2px;
+  width: 100%;
+  overflow: hidden;
+  background-color: color-mix(in oklab, var(--accent) 16%, transparent);
+}
+
+.progress-indeterminate::after {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 30%;
+  border-radius: 9999px;
+  background-color: var(--accent);
+  animation: pigeon-progress 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .progress-indeterminate::after {
+    animation: none;
+    width: 100%;
+    opacity: 0.5;
+  }
+}

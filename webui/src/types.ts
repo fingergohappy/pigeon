@@ -200,6 +200,10 @@ export function isSeen(flags: MessageFlag[]): boolean {
   return flags.includes('seen');
 }
 
+export function isFlagged(flags: MessageFlag[]): boolean {
+  return flags.includes('flagged');
+}
+
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
