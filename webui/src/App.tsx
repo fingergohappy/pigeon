@@ -724,9 +724,9 @@ export default function App() {
     try {
       await rpcCall(activeProfile, 'move_message', {
         account: accountId,
-        folder: detail.summary.folder,
+        from: detail.summary.folder,
         uid: detail.summary.uid,
-        target_folder: targetFolder,
+        to: targetFolder,
       });
       showToast('已移动邮件');
       setSelectedDetail(null);
@@ -755,7 +755,7 @@ export default function App() {
   };
 
   const handleDeleteAccount = async (accountId: string) => {
-    await rpcCall(activeProfile, 'delete_account', { id: accountId });
+    await rpcCall(activeProfile, 'delete_account', { account: accountId });
     showToast(`已移除邮箱 ${accountId}`);
     if (activeAccount === accountId) {
       setActiveAccount('');
