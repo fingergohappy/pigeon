@@ -1885,4 +1885,262 @@ var = "PW"
             .expect("daemon should exit cleanly after graceful idle interrupt")
             .unwrap();
     }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn read_message_uses_cache_first_and_set_flags_updates_store() {
+        use mail_core::{MailBackend, MessageFlag};
+        use std::collections::HashMap;
+        use std::future::Future;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingBackend {
+            fetch_calls: Arc<AtomicUsize>,
+            flag_calls: Arc<AtomicUsize>,
+        }
+
+        impl MailBackend for CountingBackend {
+            fn list_folders(
+                &mut self,
+            ) -> impl Future<Output = Result<Vec<mail_core::Folder>, MailError>> + Send
+            {
+                std::future::ready(Ok(Vec::new()))
+            }
+
+            fn fetch_summaries(
+                &mut self,
+                _folder: &FolderPath,
+                _limit: u32,
+                _offset: u32,
+            ) -> impl Future<Output = Result<Vec<MessageSummary>, MailError>> + Send {
+                std::future::ready(Ok(Vec::new()))
+            }
+
+            fn fetch_message(
+                &mut self,
+                folder: &FolderPath,
+                uid: MessageUid,
+            ) -> impl Future<Output = Result<MessageDetail, MailError>> + Send {
+                self.fetch_calls.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Err(MailError::MessageNotFound {
+                    folder: folder.clone(),
+                    uid,
+                }))
+            }
+
+            fn save_draft(
+                &mut self,
+                _folder: Option<&FolderPath>,
+                _message: &OutgoingMessage,
+            ) -> impl Future<Output = Result<(FolderPath, MessageUid), MailError>> + Send
+            {
+                std::future::ready(Err(MailError::Internal("unused".to_owned())))
+            }
+
+            fn move_message(
+                &mut self,
+                _from: &FolderPath,
+                _uid: MessageUid,
+                _to: &FolderPath,
+            ) -> impl Future<Output = Result<Option<MessageUid>, MailError>> + Send {
+                std::future::ready(Ok(None))
+            }
+
+            fn append_message(
+                &mut self,
+                _folder: Option<&FolderPath>,
+                _raw_rfc5322: &[u8],
+            ) -> impl Future<Output = Result<(FolderPath, MessageUid), MailError>> + Send
+            {
+                std::future::ready(Err(MailError::Internal("unused".to_owned())))
+            }
+
+            fn sync_folder(
+                &mut self,
+                folder: &FolderPath,
+                _cursor: Option<&mail_core::SyncCursor>,
+            ) -> impl Future<Output = Result<mail_core::SyncReport, MailError>> + Send {
+                std::future::ready(Ok(mail_core::SyncReport {
+                    folder: folder.clone(),
+                    new_messages: Vec::new(),
+                    uid_validity_reset: false,
+                    cursor: mail_core::SyncCursor {
+                        folder: folder.clone(),
+                        uid_validity: mail_core::UidValidity::new(1).unwrap(),
+                        uid_next: MessageUid::new(1).unwrap(),
+                        highest_modseq: None,
+                    },
+                }))
+            }
+
+            fn idle_once(
+                &mut self,
+                _folder: &FolderPath,
+                _timeout: std::time::Duration,
+            ) -> impl Future<Output = Result<mail_core::IdleWakeup, MailError>> + Send {
+                std::future::ready(Ok(mail_core::IdleWakeup::Timeout))
+            }
+
+            fn noop(&mut self) -> impl Future<Output = Result<(), MailError>> + Send {
+                std::future::ready(Ok(()))
+            }
+
+            fn search_messages(
+                &mut self,
+                _folder: &FolderPath,
+                _query: &str,
+                _limit: u32,
+            ) -> impl Future<Output = Result<Vec<MessageSummary>, MailError>> + Send {
+                std::future::ready(Ok(Vec::new()))
+            }
+
+            fn set_flags(
+                &mut self,
+                _folder: &FolderPath,
+                _uid: MessageUid,
+                _seen: Option<bool>,
+                _flagged: Option<bool>,
+            ) -> impl Future<Output = Result<(), MailError>> + Send {
+                self.flag_calls.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Ok(()))
+            }
+        }
+
+        let fetch_calls = Arc::new(AtomicUsize::new(0));
+        let flag_calls = Arc::new(AtomicUsize::new(0));
+        let acc_id = AccountId::new("cachetest").unwrap();
+        let inbox = FolderPath::new("INBOX").unwrap();
+        let uid = MessageUid::new(42).unwrap();
+        let sock = temp_socket_path("cache-flags");
+        let _ = fs::remove_file(&sock);
+
+        let backend = CountingBackend {
+            fetch_calls: Arc::clone(&fetch_calls),
+            flag_calls: Arc::clone(&flag_calls),
+        };
+        let handle = start_with_registry(DaemonConfig::in_memory(sock.clone()), {
+            let acc_id = acc_id.clone();
+            move |store, event_bus, shutdown, tracker| {
+                let actor = spawn_account_actor_with_options(
+                    acc_id.clone(),
+                    backend,
+                    store.clone(),
+                    event_bus.clone(),
+                    shutdown.clone(),
+                    tracker,
+                    ActorOptions::default(),
+                );
+                let mut map = HashMap::new();
+                map.insert(acc_id, actor);
+                ActorRegistry::new(map, Vec::new())
+            }
+        })
+        .await
+        .unwrap();
+
+        let store = handle.store();
+        store
+            .upsert_account(AccountSummary {
+                id: acc_id.clone(),
+                display_name: "Cache Test".to_owned(),
+                email: EmailAddress::address_only("me@example.com").unwrap(),
+                protocol: ProtocolKind::ImapSmtp,
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_folder(
+                acc_id.clone(),
+                mail_core::Folder {
+                    path: inbox.clone(),
+                    name: "INBOX".to_owned(),
+                    special_use: Some(mail_core::SpecialUse::Inbox),
+                    delimiter: Some('/'),
+                    selectable: true,
+                    unread_count: None,
+                    total_count: None,
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .upsert_message(
+                acc_id.clone(),
+                MessageDetail {
+                    summary: MessageSummary {
+                        folder: inbox.clone(),
+                        uid,
+                        message_id: None,
+                        subject: "Cached Hello".to_owned(),
+                        from: vec![EmailAddress::address_only("bob@example.com").unwrap()],
+                        to: vec![EmailAddress::address_only("me@example.com").unwrap()],
+                        date: None,
+                        flags: Vec::new(),
+                        has_attachments: false,
+                        size_bytes: 128,
+                        preview: Some("hello".to_owned()),
+                    },
+                    cc: Vec::new(),
+                    in_reply_to: None,
+                    references: Vec::new(),
+                    text_body: Some("cached body".to_owned()),
+                    html_body: None,
+                    attachments: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+
+        // ReadMessage 应直接命中 SQLite 缓存，绝不调用远端 fetch_message。
+        let read_resp = send_request(
+            &sock,
+            1,
+            Request::ReadMessage {
+                account: acc_id.clone(),
+                folder: inbox.clone(),
+                uid,
+            },
+        )
+        .await;
+        assert!(matches!(
+            read_resp.result,
+            ResponseResult::Ok {
+                data: Response::Message(ref d)
+            } if d.text_body.as_deref() == Some("cached body")
+        ));
+        assert_eq!(fetch_calls.load(Ordering::SeqCst), 0);
+
+        // SetFlags 应调用远端后端并同步更新本地 SQLite 标记。
+        let flag_resp = send_request(
+            &sock,
+            2,
+            Request::SetFlags {
+                account: acc_id.clone(),
+                folder: inbox.clone(),
+                uid,
+                seen: Some(true),
+                flagged: Some(true),
+            },
+        )
+        .await;
+        assert!(matches!(
+            flag_resp.result,
+            ResponseResult::Ok {
+                data: Response::FlagsUpdated { .. }
+            }
+        ));
+        assert_eq!(flag_calls.load(Ordering::SeqCst), 1);
+
+        let updated = store
+            .get_message(acc_id, inbox, uid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(updated.summary.flags.contains(&MessageFlag::Seen));
+        assert!(updated.summary.flags.contains(&MessageFlag::Flagged));
+
+        handle.shutdown();
+        handle.wait().await.unwrap();
+    }
 }

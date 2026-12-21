@@ -349,4 +349,59 @@ mod tests {
             .unwrap();
         assert_eq!(listed.len(), 10);
     }
+
+    #[test]
+    fn update_message_flags_and_prune_old_bodies() {
+        let store = MailStore::open_in_memory().unwrap();
+        let acc = sample_account("work");
+        store.upsert_account(&acc).unwrap();
+        let inbox = FolderPath::new("INBOX").unwrap();
+        store
+            .upsert_folder(&acc.id, &sample_folder("INBOX", Some(SpecialUse::Inbox)))
+            .unwrap();
+
+        for uid in 1..=5_u32 {
+            let mut msg = sample_message(uid, &format!("Subj {uid}"), &format!("Body {uid}"));
+            msg.summary.flags = Vec::new();
+            msg.html_body = Some(format!("<p>Body {uid}</p>"));
+            store.upsert_message(&acc.id, &msg).unwrap();
+        }
+
+        let u3 = MessageUid::new(3).unwrap();
+        let updated = store
+            .update_message_flags(&acc.id, &inbox, u3, Some(true), Some(true))
+            .unwrap()
+            .unwrap();
+        assert!(updated.contains(&MessageFlag::Seen));
+        assert!(updated.contains(&MessageFlag::Flagged));
+
+        // 取消已读但保留星标
+        let updated2 = store
+            .update_message_flags(&acc.id, &inbox, u3, Some(false), None)
+            .unwrap()
+            .unwrap();
+        assert!(!updated2.contains(&MessageFlag::Seen));
+        assert!(updated2.contains(&MessageFlag::Flagged));
+
+        // 只保留最新 2 封邮件正文，其余 3 封正文清空但主题保留
+        let pruned = store.prune_old_bodies(&acc.id, 2).unwrap();
+        assert_eq!(pruned, 3);
+
+        for uid in 1..=3_u32 {
+            let m = store
+                .get_message(&acc.id, &inbox, MessageUid::new(uid).unwrap())
+                .unwrap()
+                .unwrap();
+            assert!(m.text_body.is_none());
+            assert!(m.html_body.is_none());
+            assert_eq!(m.summary.subject, format!("Subj {uid}"));
+        }
+        for uid in 4..=5_u32 {
+            let m = store
+                .get_message(&acc.id, &inbox, MessageUid::new(uid).unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(m.text_body.as_deref(), Some(format!("Body {uid}").as_str()));
+        }
+    }
 }

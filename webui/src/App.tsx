@@ -51,6 +51,7 @@ import {
   type EventEnvelope,
   type Folder,
   type MessageDetail,
+  type MessageFlag,
   type MessageSummary,
   type OutboxItem,
   type ServerProfile,
@@ -80,6 +81,23 @@ interface AccountMessage extends MessageSummary {
 }
 
 const SYSTEM_SPECIAL_USES = new Set(['inbox', 'all', 'flagged', 'sent', 'drafts']);
+
+function applyFlagPatch(
+  flags: MessageFlag[],
+  seen?: boolean,
+  flagged?: boolean,
+): MessageFlag[] {
+  let next = flags;
+  if (seen !== undefined) {
+    next = next.filter((f) => f !== 'seen');
+    if (seen) next = [...next, 'seen'];
+  }
+  if (flagged !== undefined) {
+    next = next.filter((f) => f !== 'flagged');
+    if (flagged) next = [...next, 'flagged'];
+  }
+  return next;
+}
 
 function partitionAccountFolders(list: Folder[]): {
   labels: Folder[];
@@ -239,6 +257,9 @@ export default function App() {
   const searchInputRef = useRef<HTMLInputElement>(null);
   const foldersRef = useRef<Record<string, Folder[]>>({});
   foldersRef.current = foldersByAccount;
+  const foldersInFlightRef = useRef<Map<string, Promise<Folder[]>>>(new Map());
+  const listCacheRef = useRef<Map<string, AccountMessage[]>>(new Map());
+  const detailCacheRef = useRef<Map<string, MessageDetail>>(new Map());
   const nextOffsetRef = useRef(0);
   const listReqSeqRef = useRef(0);
 
@@ -310,15 +331,23 @@ export default function App() {
   const loadFolders = useCallback(
     async (account: string): Promise<Folder[]> => {
       if (!account || account === ALL_ACCOUNTS) return [];
-      try {
-        const list = await rpcCall<Folder[]>(activeProfile, 'list_folders', { account });
-        foldersRef.current = { ...foldersRef.current, [account]: list };
-        setFoldersByAccount((prev) => ({ ...prev, [account]: list }));
-        return list;
-      } catch (err) {
-        handleApiError(err);
-        return [];
-      }
+      const inflight = foldersInFlightRef.current.get(account);
+      if (inflight) return inflight;
+      const promise = (async () => {
+        try {
+          const list = await rpcCall<Folder[]>(activeProfile, 'list_folders', { account });
+          foldersRef.current = { ...foldersRef.current, [account]: list };
+          setFoldersByAccount((prev) => ({ ...prev, [account]: list }));
+          return list;
+        } catch (err) {
+          handleApiError(err);
+          return [];
+        } finally {
+          foldersInFlightRef.current.delete(account);
+        }
+      })();
+      foldersInFlightRef.current.set(account, promise);
+      return promise;
     },
     [activeProfile, handleApiError],
   );
@@ -382,18 +411,30 @@ export default function App() {
 
       const seq = ++listReqSeqRef.current;
       const reqOffset = append ? nextOffsetRef.current : 0;
+      const cacheKey = !activeQuery.trim() ? `${activeAccount}:${view}:${activeFolder}` : null;
 
       if (append) {
         setLoadingMore(true);
       } else {
         setLoadingList(true);
         nextOffsetRef.current = 0;
+        if (cacheKey) {
+          const cached = listCacheRef.current.get(cacheKey);
+          if (cached && cached.length > 0) {
+            setMessages(cached);
+          }
+        }
       }
 
       try {
         let fetchedAnyFullPage = false;
+        const progressiveMerge = !append && targets.length > 1;
+        let receivedAny = false;
+        const accAccum: AccountMessage[] = [];
+
         const settled = await Promise.allSettled(
           targets.map(async (accId) => {
+            let mapped: AccountMessage[];
             if (activeQuery.trim()) {
               const rows = await rpcCall<MessageSummary[]>(activeProfile, 'search_messages', {
                 account: accId,
@@ -401,27 +442,31 @@ export default function App() {
                 limit: PAGE_SIZE,
                 remote: searchRemote,
               });
-              return rows.map((r): AccountMessage => ({ ...r, accountId: accId }));
-            }
-
-            let targetFolder: string | null = null;
-            if (view === 'folder') {
-              targetFolder = activeFolder;
+              mapped = rows.map((r): AccountMessage => ({ ...r, accountId: accId }));
             } else {
-              targetFolder = await resolveSpecialFolder(accId, view);
-            }
-            if (!targetFolder) return [] as AccountMessage[];
+              const targetFolder =
+                view === 'folder' ? activeFolder : await resolveSpecialFolder(accId, view);
+              if (!targetFolder) return [] as AccountMessage[];
 
-            const rows = await rpcCall<MessageSummary[]>(activeProfile, 'list_messages', {
-              account: accId,
-              folder: targetFolder,
-              limit: PAGE_SIZE,
-              offset: reqOffset,
-            });
-            if (rows.length >= PAGE_SIZE) {
-              fetchedAnyFullPage = true;
+              const rows = await rpcCall<MessageSummary[]>(activeProfile, 'list_messages', {
+                account: accId,
+                folder: targetFolder,
+                limit: PAGE_SIZE,
+                offset: reqOffset,
+              });
+              if (rows.length >= PAGE_SIZE) {
+                fetchedAnyFullPage = true;
+              }
+              mapped = rows.map((r): AccountMessage => ({ ...r, accountId: accId }));
             }
-            return rows.map((r): AccountMessage => ({ ...r, accountId: accId }));
+
+            if (progressiveMerge && seq === listReqSeqRef.current && mapped.length > 0) {
+              receivedAny = true;
+              accAccum.push(...mapped);
+              const partial = mergeUniqueMessages([], accAccum);
+              setMessages(partial);
+            }
+            return mapped;
           }),
         );
 
@@ -433,10 +478,18 @@ export default function App() {
         }
 
         if (append) {
-          setMessages((prev) => mergeUniqueMessages(prev, batch));
+          setMessages((prev) => {
+            const merged = mergeUniqueMessages(prev, batch);
+            if (cacheKey) listCacheRef.current.set(cacheKey, merged);
+            return merged;
+          });
           nextOffsetRef.current = reqOffset + PAGE_SIZE;
         } else {
-          setMessages(sortByDateDesc(batch));
+          const sorted = sortByDateDesc(batch);
+          if (!receivedAny || sorted.length > 0) {
+            setMessages(sorted);
+          }
+          if (cacheKey) listCacheRef.current.set(cacheKey, sorted);
           nextOffsetRef.current = PAGE_SIZE;
         }
         setHasMore(!activeQuery.trim() && fetchedAnyFullPage);
@@ -478,19 +531,137 @@ export default function App() {
     }
   }, [activeProfile, outboxPendingOnly, handleApiError]);
 
+  const patchMessageFlags = useCallback(
+    (accountId: string, folder: string, uid: number, seen?: boolean, flagged?: boolean) => {
+      const matches = (m: { folder: string; uid: number }, acc: string) =>
+        acc === accountId && m.folder === folder && m.uid === uid;
+
+      setMessages((prev) =>
+        prev.map((m) =>
+          matches(m, m.accountId)
+            ? { ...m, flags: applyFlagPatch(m.flags, seen, flagged) }
+            : m,
+        ),
+      );
+      setSelectedDetail((prev) =>
+        prev && matches(prev.summary, selectedAccountId)
+          ? {
+              ...prev,
+              summary: {
+                ...prev.summary,
+                flags: applyFlagPatch(prev.summary.flags, seen, flagged),
+              },
+            }
+          : prev,
+      );
+      const dKey = `${accountId}:${folder}:${uid}`;
+      const cachedDetail = detailCacheRef.current.get(dKey);
+      if (cachedDetail) {
+        detailCacheRef.current.set(dKey, {
+          ...cachedDetail,
+          summary: {
+            ...cachedDetail.summary,
+            flags: applyFlagPatch(cachedDetail.summary.flags, seen, flagged),
+          },
+        });
+      }
+      for (const [k, rows] of listCacheRef.current.entries()) {
+        let changed = false;
+        const nextRows = rows.map((m) => {
+          if (!matches(m, m.accountId)) return m;
+          changed = true;
+          return { ...m, flags: applyFlagPatch(m.flags, seen, flagged) };
+        });
+        if (changed) listCacheRef.current.set(k, nextRows);
+      }
+    },
+    [selectedAccountId],
+  );
+
+  const handleToggleSeen = useCallback(
+    (accountId: string, detail: MessageDetail, nextSeen: boolean) => {
+      const { folder, uid } = detail.summary;
+      patchMessageFlags(accountId, folder, uid, nextSeen, undefined);
+      void rpcCall(activeProfile, 'set_flags', {
+        account: accountId,
+        folder,
+        uid,
+        seen: nextSeen,
+      }).catch((err) => {
+        patchMessageFlags(accountId, folder, uid, !nextSeen, undefined);
+        handleApiError(err);
+      });
+    },
+    [activeProfile, patchMessageFlags, handleApiError],
+  );
+
+  const handleToggleFlagged = useCallback(
+    (accountId: string, detail: MessageDetail, nextFlagged: boolean) => {
+      const { folder, uid } = detail.summary;
+      patchMessageFlags(accountId, folder, uid, undefined, nextFlagged);
+      void rpcCall(activeProfile, 'set_flags', {
+        account: accountId,
+        folder,
+        uid,
+        flagged: nextFlagged,
+      }).catch((err) => {
+        patchMessageFlags(accountId, folder, uid, undefined, !nextFlagged);
+        handleApiError(err);
+      });
+    },
+    [activeProfile, patchMessageFlags, handleApiError],
+  );
+
   const openMessage = useCallback(
     async (summary: AccountMessage) => {
       setSelectedAccountId(summary.accountId);
-      setLoadingDetail(true);
       if (!foldersRef.current[summary.accountId]) {
         void loadFolders(summary.accountId);
       }
+
+      const shouldAutoSeen = !isSeen(summary.flags) && view !== 'drafts';
+      if (shouldAutoSeen) {
+        patchMessageFlags(summary.accountId, summary.folder, summary.uid, true, undefined);
+        void rpcCall(activeProfile, 'set_flags', {
+          account: summary.accountId,
+          folder: summary.folder,
+          uid: summary.uid,
+          seen: true,
+        }).catch((err) => {
+          patchMessageFlags(summary.accountId, summary.folder, summary.uid, false, undefined);
+          handleApiError(err);
+        });
+      }
+
+      const key = `${summary.accountId}:${summary.folder}:${summary.uid}`;
+      const cached = detailCacheRef.current.get(key);
+      if (cached) {
+        setSelectedDetail(cached);
+        setLoadingDetail(false);
+        return;
+      }
+
+      setLoadingDetail(true);
       try {
-        const detail = await rpcCall<MessageDetail>(activeProfile, 'read_message', {
+        const fetched = await rpcCall<MessageDetail>(activeProfile, 'read_message', {
           account: summary.accountId,
           folder: summary.folder,
           uid: summary.uid,
         });
+        const detail = shouldAutoSeen
+          ? {
+              ...fetched,
+              summary: {
+                ...fetched.summary,
+                flags: applyFlagPatch(fetched.summary.flags, true, undefined),
+              },
+            }
+          : fetched;
+        if (detailCacheRef.current.size >= 100) {
+          const oldest = detailCacheRef.current.keys().next().value;
+          if (oldest) detailCacheRef.current.delete(oldest);
+        }
+        detailCacheRef.current.set(key, detail);
         setSelectedDetail(detail);
       } catch (err) {
         handleApiError(err);
@@ -498,7 +669,7 @@ export default function App() {
         setLoadingDetail(false);
       }
     },
-    [loadFolders, activeProfile, handleApiError],
+    [view, loadFolders, activeProfile, patchMessageFlags, handleApiError],
   );
 
   useEffect(() => {
@@ -642,12 +813,14 @@ export default function App() {
   ]);
 
   const switchView = (next: MailboxView, folderPath?: string) => {
+    const nextFolder = folderPath ?? activeFolder;
     setView(next);
     if (folderPath !== undefined) setActiveFolder(folderPath);
     setSelectedDetail(null);
     setListFilter('all');
-    if (next !== 'folder' || folderPath !== activeFolder) {
-      setMessages([]);
+    if (next !== 'outbox') {
+      const cached = listCacheRef.current.get(`${activeAccount}:${next}:${nextFolder}`);
+      setMessages(cached ?? []);
       setHasMore(false);
     }
     setActiveQuery('');
@@ -1644,6 +1817,8 @@ export default function App() {
               trustedSenders={prefs.trustedSenders}
               onTrustSender={handleTrustSender}
               onOpenSettings={() => setShowSettingsModal(true)}
+              onToggleSeen={handleToggleSeen}
+              onToggleFlagged={handleToggleFlagged}
               onBack={() => setSelectedDetail(null)}
               onReply={(accId, detail) => {
                 setComposeAccountId(accId);

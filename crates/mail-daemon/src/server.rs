@@ -906,17 +906,25 @@ pub(crate) async fn dispatch_request(
             account,
             folder,
             uid,
-        } => match state.actors.get(&account) {
-            Some(actor) => actor
-                .read_message(folder, uid)
+        } => {
+            // 优先命中本地 SQLite 正文缓存（已读过的邮件毫秒级秒开，不穿透远端 IMAP）。
+            if let Ok(Some(cached)) = state
+                .store
+                .get_message(account.clone(), folder.clone(), uid)
                 .await
-                .map(|detail| Response::Message(Box::new(detail))),
-            None => match state.store.get_message(account, folder.clone(), uid).await {
-                Ok(Some(detail)) => Ok(Response::Message(Box::new(detail))),
-                Ok(None) => Err(MailError::MessageNotFound { folder, uid }),
-                Err(err) => Err(err),
-            },
-        },
+                && (cached.text_body.is_some() || cached.html_body.is_some())
+            {
+                Ok(Response::Message(Box::new(cached)))
+            } else {
+                match state.actors.get(&account) {
+                    Some(actor) => actor
+                        .read_message(folder, uid)
+                        .await
+                        .map(|detail| Response::Message(Box::new(detail))),
+                    None => Err(MailError::MessageNotFound { folder, uid }),
+                }
+            }
+        }
         Request::SaveDraft {
             account,
             folder,
@@ -957,6 +965,23 @@ pub(crate) async fn dispatch_request(
                 Err(err) => Err(err),
             }
         }
+        Request::SetFlags {
+            account,
+            folder,
+            uid,
+            seen,
+            flagged,
+        } => match state.actors.get(&account) {
+            Some(handle) => handle
+                .set_flags(folder.clone(), uid, seen, flagged)
+                .await
+                .map(|()| Response::FlagsUpdated { folder, uid }),
+            None => state
+                .store
+                .update_message_flags(account, folder.clone(), uid, seen, flagged)
+                .await
+                .map(|_| Response::FlagsUpdated { folder, uid }),
+        },
         Request::SendMessage {
             account,
             idempotency_key,
@@ -1186,6 +1211,7 @@ const fn request_name(req: &Request) -> &'static str {
         Request::SaveDraft { .. } => "save_draft",
         Request::SendMessage { .. } => "send_message",
         Request::MoveMessage { .. } => "move_message",
+        Request::SetFlags { .. } => "set_flags",
         Request::SearchMessages { .. } => "search_messages",
         Request::ListOutbox { .. } => "list_outbox",
         Request::UpsertAccount { .. } => "upsert_account",

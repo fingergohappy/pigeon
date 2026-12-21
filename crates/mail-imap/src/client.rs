@@ -73,6 +73,9 @@ impl async_imap::Authenticator for XOAuth2Authenticator {
     }
 }
 
+/// 列表/搜索精简头字段查询（剔除冗长 `Received`/`DKIM`/`ARC` 头，显著减少跨境流量）。
+const SUMMARY_FETCH_QUERY: &str = "(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID CONTENT-TYPE)])";
+
 /// 单个常规 IMAP 读写/同步操作默认超时时间（防止半开连接永久挂死 Actor）。
 const IMAP_OP_TIMEOUT: Duration = Duration::from_secs(45);
 /// 轻量控制指令（`EXAMINE` / `NOOP` / `IDLE init` / `DONE`）默认超时时间。
@@ -606,6 +609,41 @@ impl MailBackend for ImapBackend {
         }
         res
     }
+
+    async fn set_flags(
+        &mut self,
+        folder: &FolderPath,
+        uid: MessageUid,
+        seen: Option<bool>,
+        flagged: Option<bool>,
+    ) -> Result<(), MailError> {
+        if seen.is_none() && flagged.is_none() {
+            return Ok(());
+        }
+        let session = self.ensure_connected().await?;
+        let res = match session {
+            ImapSession::Tls(s) => {
+                with_imap_timeout(
+                    IMAP_QUICK_TIMEOUT,
+                    "set_flags",
+                    set_flags_inner(s, folder, uid, seen, flagged),
+                )
+                .await
+            }
+            ImapSession::Plain(s) => {
+                with_imap_timeout(
+                    IMAP_QUICK_TIMEOUT,
+                    "set_flags",
+                    set_flags_inner(s, folder, uid, seen, flagged),
+                )
+                .await
+            }
+        };
+        if res.is_err() {
+            self.reset_session();
+        }
+        res
+    }
 }
 
 /// 按认证模式执行 `LOGIN` 或 `AUTHENTICATE XOAUTH2`（同时复用在 TLS 与 Plain 流上）。
@@ -701,7 +739,7 @@ where
     Ok(folders)
 }
 
-/// 泛型实现按 UID 倒序分页拉取邮件头摘要（使用 `BODY.PEEK[HEADER]`，绝不误标已读）。
+/// 泛型实现按序列号倒序分页拉取精简邮件头摘要（免去 `UID SEARCH ALL`，显著提速）。
 async fn fetch_summaries_inner<T>(
     session: &mut Session<T>,
     folder: &FolderPath,
@@ -711,26 +749,17 @@ async fn fetch_summaries_inner<T>(
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
-    session.examine(folder.as_str()).await.map_err(imap_err)?;
-    let all_uids = session.uid_search("ALL").await.map_err(imap_err)?;
-    let mut uids: Vec<u32> = all_uids.into_iter().collect();
-    // 按 UID 降序，让最新邮件排在最前面。
-    uids.sort_unstable_by(|a, b| b.cmp(a));
-
-    let start = usize::try_from(offset).unwrap_or(usize::MAX);
-    if start >= uids.len() || limit == 0 {
+    let mailbox = session.examine(folder.as_str()).await.map_err(imap_err)?;
+    let total = mailbox.exists;
+    if total == 0 || limit == 0 || offset >= total {
         return Ok(Vec::new());
     }
-    let end = start.saturating_add(usize::try_from(limit).unwrap_or(usize::MAX));
-    let page = &uids[start..uids.len().min(end)];
-    let uid_set = page
-        .iter()
-        .map(u32::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
+    let end = total.saturating_sub(offset);
+    let start = end.saturating_sub(limit.saturating_sub(1)).max(1);
+    let seq_set = format!("{start}:{end}");
 
     let fetches: Vec<Fetch> = session
-        .uid_fetch(&uid_set, "(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER])")
+        .fetch(&seq_set, SUMMARY_FETCH_QUERY)
         .await
         .map_err(imap_err)?
         .try_collect()
@@ -1099,7 +1128,7 @@ where
         .join(",");
 
     let fetches: Vec<Fetch> = session
-        .uid_fetch(&uid_set, "(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER])")
+        .uid_fetch(&uid_set, SUMMARY_FETCH_QUERY)
         .await
         .map_err(imap_err)?
         .try_collect()
@@ -1125,6 +1154,62 @@ where
 
     summaries.sort_unstable_by_key(|s| std::cmp::Reverse(s.uid));
     Ok(summaries)
+}
+
+/// 泛型实现修改单封邮件的远端 IMAP 标记（`\Seen` / `\Flagged`）。
+async fn set_flags_inner<T>(
+    session: &mut Session<T>,
+    folder: &FolderPath,
+    uid: MessageUid,
+    seen: Option<bool>,
+    flagged: Option<bool>,
+) -> Result<(), MailError>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    let mut add_flags = Vec::new();
+    let mut remove_flags = Vec::new();
+    if let Some(is_seen) = seen {
+        if is_seen {
+            add_flags.push("\\Seen");
+        } else {
+            remove_flags.push("\\Seen");
+        }
+    }
+    if let Some(is_flagged) = flagged {
+        if is_flagged {
+            add_flags.push("\\Flagged");
+        } else {
+            remove_flags.push("\\Flagged");
+        }
+    }
+    if add_flags.is_empty() && remove_flags.is_empty() {
+        return Ok(());
+    }
+
+    session.select(folder.as_str()).await.map_err(imap_err)?;
+    let uid_str = uid.to_string();
+    if !add_flags.is_empty() {
+        let query = format!("+FLAGS.SILENT ({})", add_flags.join(" "));
+        let _ = session
+            .uid_store(&uid_str, &query)
+            .await
+            .map_err(imap_err)?
+            .try_collect::<Vec<_>>()
+            .await
+            .map_err(imap_err)?;
+    }
+    if !remove_flags.is_empty() {
+        let query = format!("-FLAGS.SILENT ({})", remove_flags.join(" "));
+        let _ = session
+            .uid_store(&uid_str, &query)
+            .await
+            .map_err(imap_err)?
+            .try_collect::<Vec<_>>()
+            .await
+            .map_err(imap_err)?;
+    }
+    Ok(())
 }
 
 /// 将 `async-imap` 错误统一包装为 [`MailError::ProtocolError`]。

@@ -143,6 +143,21 @@ pub enum Request {
         /// 目标目录。
         to: FolderPath,
     },
+    /// 更新单封邮件标记（如已读 `\Seen` / 星标 `\Flagged`）。
+    SetFlags {
+        /// 目标账号。
+        account: AccountId,
+        /// 所在目录。
+        folder: FolderPath,
+        /// 邮件 UID。
+        uid: MessageUid,
+        /// 是否标为已读（`None` 表示不修改）。
+        #[serde(default)]
+        seen: Option<bool>,
+        /// 是否加星标（`None` 表示不修改）。
+        #[serde(default)]
+        flagged: Option<bool>,
+    },
     /// 搜索指定账号的邮件（默认查本地 `FTS5` 缓存；`remote = true` 时走远端服务端搜索）。
     SearchMessages {
         /// 目标账号。
@@ -268,6 +283,13 @@ pub enum Response {
         to: FolderPath,
         /// 远端返回的新 UID（若协议支持 `UIDPLUS` / `MOVE`）。
         new_uid: Option<MessageUid>,
+    },
+    /// 邮件标记已更新。
+    FlagsUpdated {
+        /// 所在目录。
+        folder: FolderPath,
+        /// 邮件 UID。
+        uid: MessageUid,
     },
     /// Outbox 发信队列列表。
     Outbox(Vec<OutboxItem>),

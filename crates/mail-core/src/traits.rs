@@ -125,6 +125,19 @@ pub trait MailBackend: Send {
         query: &str,
         limit: u32,
     ) -> impl Future<Output = Result<Vec<MessageSummary>, MailError>> + Send;
+
+    /// 修改单封邮件的远端标记（如 `\Seen` 已读、`\Flagged` 星标）。
+    ///
+    /// 默认为空操作，供只读/内存测试后端直接继承。
+    fn set_flags(
+        &mut self,
+        _folder: &FolderPath,
+        _uid: MessageUid,
+        _seen: Option<bool>,
+        _flagged: Option<bool>,
+    ) -> impl Future<Output = Result<(), MailError>> + Send {
+        std::future::ready(Ok(()))
+    }
 }
 
 /// 邮件外发传输层统一异步抽象（SMTP / Gmail API / JMAP）。

@@ -545,6 +545,9 @@ fn print_response(resp: &Response, json: bool) -> Result<(), CliError> {
         Response::MessageMoved { from, to, new_uid } => {
             writeln!(stdout, "moved {from} -> {to} (new_uid={new_uid:?})")?;
         }
+        Response::FlagsUpdated { folder, uid } => {
+            writeln!(stdout, "flags updated: {folder} uid={uid}")?;
+        }
         Response::SendQueued {
             outbox_id,
             idempotency_key,

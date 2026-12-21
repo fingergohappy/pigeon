@@ -146,6 +146,29 @@ impl AsyncMailStore {
             .await
     }
 
+    /// 局部更新缓存邮件的 `Seen` / `Flagged` 标记。
+    pub async fn update_message_flags(
+        &self,
+        account_id: AccountId,
+        folder: FolderPath,
+        uid: MessageUid,
+        seen: Option<bool>,
+        flagged: Option<bool>,
+    ) -> Result<Option<Vec<mail_core::MessageFlag>>, MailError> {
+        self.call(move |store| store.update_message_flags(&account_id, &folder, uid, seen, flagged))
+            .await
+    }
+
+    /// 清理超出上限的旧邮件正文缓存（保留摘要元数据）。
+    pub async fn prune_old_bodies(
+        &self,
+        account_id: AccountId,
+        keep_latest: u32,
+    ) -> Result<u64, MailError> {
+        self.call(move |store| store.prune_old_bodies(&account_id, keep_latest))
+            .await
+    }
+
     /// 分页列出指定目录下的邮件摘要。
     pub async fn list_messages(
         &self,

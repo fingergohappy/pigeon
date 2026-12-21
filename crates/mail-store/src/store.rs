@@ -20,6 +20,9 @@ use time::format_description::well_known::Rfc3339;
 use crate::migrations::run_migrations;
 use crate::outbox::{OutboxRecord, decode_status, encode_status, validate_transition};
 
+/// 每个账号默认保留正文缓存的最新邮件数量上限（仅保留元数据，控制磁盘占用）。
+pub const DEFAULT_BODY_CACHE_LIMIT: u32 = 400;
+
 /// 本地 SQLite 存储引擎（单连接独占）。
 pub struct MailStore {
     conn: Connection,
@@ -323,7 +326,90 @@ impl MailStore {
                 ],
             )
             .map_err(|err| storage_err("upsert_message", err))?;
+
+        if detail.text_body.is_some() || detail.html_body.is_some() {
+            let _ = self.prune_old_bodies(account_id, DEFAULT_BODY_CACHE_LIMIT);
+        }
         Ok(())
+    }
+
+    /// 局部更新本地缓存邮件的 `Seen` / `Flagged` 标记，返回更新后的完整标记列表。
+    pub fn update_message_flags(
+        &self,
+        account_id: &AccountId,
+        folder: &FolderPath,
+        uid: MessageUid,
+        seen: Option<bool>,
+        flagged: Option<bool>,
+    ) -> Result<Option<Vec<MessageFlag>>, MailError> {
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT flags_json FROM messages
+                 WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3",
+                params![account_id.as_str(), folder.as_str(), i64::from(uid.get())],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| storage_err("select flags_json", err))?;
+        let Some(raw) = existing else {
+            return Ok(None);
+        };
+        let mut flags: Vec<MessageFlag> = from_json(&raw, "message.flags")?;
+        if let Some(is_seen) = seen {
+            flags.retain(|f| !matches!(f, MessageFlag::Seen));
+            if is_seen {
+                flags.push(MessageFlag::Seen);
+            }
+        }
+        if let Some(is_flagged) = flagged {
+            flags.retain(|f| !matches!(f, MessageFlag::Flagged));
+            if is_flagged {
+                flags.push(MessageFlag::Flagged);
+            }
+        }
+        let next_json = to_json(&flags, "message.flags")?;
+        self.conn
+            .execute(
+                "UPDATE messages SET flags_json = ?4
+                 WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3",
+                params![
+                    account_id.as_str(),
+                    folder.as_str(),
+                    i64::from(uid.get()),
+                    next_json
+                ],
+            )
+            .map_err(|err| storage_err("update_message_flags", err))?;
+        Ok(Some(flags))
+    }
+
+    /// 清理指定账号超出 `keep_latest` 条的旧邮件正文（保留发件人/主题等轻量摘要）。
+    pub fn prune_old_bodies(
+        &self,
+        account_id: &AccountId,
+        keep_latest: u32,
+    ) -> Result<u64, MailError> {
+        let updated = self
+            .conn
+            .execute(
+                "UPDATE messages
+                 SET text_body = NULL, html_body = NULL
+                 WHERE account_id = ?1
+                   AND (text_body IS NOT NULL OR html_body IS NOT NULL)
+                   AND id NOT IN (
+                       SELECT id FROM messages
+                       WHERE account_id = ?1
+                         AND (text_body IS NOT NULL OR html_body IS NOT NULL)
+                       ORDER BY id DESC
+                       LIMIT ?2
+                   )",
+                params![account_id.as_str(), i64::from(keep_latest)],
+            )
+            .map_err(|err| storage_err("prune_old_bodies", err))?;
+        u64::try_from(updated).map_err(|_| MailError::StorageError {
+            reason: "pruned row count overflow".to_owned(),
+        })
     }
 
     /// 按 UID 倒序分页列出指定目录下的邮件摘要。

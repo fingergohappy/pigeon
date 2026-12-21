@@ -10,10 +10,12 @@ import {
   FolderInput,
   Forward,
   Info,
+  Mail,
   MailOpen,
   Paperclip,
   Reply,
   ShieldAlert,
+  Star,
   Trash2,
 } from 'lucide-react';
 import {
@@ -26,6 +28,8 @@ import {
   formatDateFull,
   formatEmailAddress,
   formatShortAddress,
+  isFlagged,
+  isSeen,
   type Folder,
   type MessageDetail,
 } from '../types';
@@ -41,6 +45,8 @@ interface Props {
   trustedSenders: string[];
   onTrustSender: (address: string) => void;
   onOpenSettings: () => void;
+  onToggleSeen: (accountId: string, detail: MessageDetail, nextSeen: boolean) => void;
+  onToggleFlagged: (accountId: string, detail: MessageDetail, nextFlagged: boolean) => void;
   onReply: (accountId: string, detail: MessageDetail) => void;
   onForward: (accountId: string, detail: MessageDetail) => void;
   onEditDraft?: (accountId: string, detail: MessageDetail) => void;
@@ -120,6 +126,8 @@ export function MessagePane({
   trustedSenders,
   onTrustSender,
   onOpenSettings,
+  onToggleSeen,
+  onToggleFlagged,
   onReply,
   onForward,
   onEditDraft,
@@ -212,6 +220,8 @@ export function MessagePane({
 
   const hasHtml = Boolean(detail.html_body);
   const showHtml = hasHtml && viewMode === 'html' && sanitized !== null;
+  const seen = isSeen(detail.summary.flags);
+  const flagged = isFlagged(detail.summary.flags);
   const selectableFolders = folders.filter(
     (f) => f.selectable && f.path !== detail.summary.folder,
   );
@@ -323,6 +333,29 @@ export function MessagePane({
               <FileEdit className="h-3.5 w-3.5" /> <span>继续编辑</span>
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => onToggleFlagged(accountId, detail, !flagged)}
+            title={flagged ? '取消星标' : '加星标'}
+            aria-label={flagged ? '取消星标' : '加星标'}
+            aria-pressed={flagged}
+            className={`inline-flex items-center justify-center rounded-lg border p-1.5 transition ${
+              flagged
+                ? 'border-[var(--draft-border)] bg-[var(--draft-soft)] text-amber-500'
+                : 'border-[var(--border)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <Star className={`h-3.5 w-3.5 ${flagged ? 'fill-amber-400' : ''}`} />
+          </button>
+          <button
+            type="button"
+            onClick={() => onToggleSeen(accountId, detail, !seen)}
+            title={seen ? '标为未读' : '标为已读'}
+            aria-label={seen ? '标为未读' : '标为已读'}
+            className="inline-flex items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--bg-canvas)] p-1.5 text-[var(--text-secondary)] transition hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+          >
+            {seen ? <Mail className="h-3.5 w-3.5" /> : <MailOpen className="h-3.5 w-3.5" />}
+          </button>
           <button
             type="button"
             onClick={() => onReply(accountId, detail)}

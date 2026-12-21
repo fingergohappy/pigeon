@@ -97,6 +97,13 @@ enum ActorCommand {
         limit: u32,
         reply: oneshot::Sender<Result<Vec<MessageSummary>, MailError>>,
     },
+    SetFlags {
+        folder: FolderPath,
+        uid: MessageUid,
+        seen: Option<bool>,
+        flagged: Option<bool>,
+        reply: oneshot::Sender<Result<(), MailError>>,
+    },
 }
 
 /// 可低成本克隆的账号 Actor 客户端句柄。
@@ -214,6 +221,26 @@ impl AccountHandle {
             folder,
             query,
             limit,
+            reply,
+        })
+        .await?;
+        self.recv_reply(rx).await
+    }
+
+    /// 请求远端修改单封邮件标记（`\Seen` / `\Flagged`）。
+    pub async fn set_flags(
+        &self,
+        folder: FolderPath,
+        uid: MessageUid,
+        seen: Option<bool>,
+        flagged: Option<bool>,
+    ) -> Result<(), MailError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(ActorCommand::SetFlags {
+            folder,
+            uid,
+            seen,
+            flagged,
             reply,
         })
         .await?;
@@ -703,6 +730,7 @@ async fn reconcile_folder<B: MailBackend>(
 }
 
 /// 在 Actor 独占的 `&mut B` 上执行单条命令，并把结果回写 SQLite 缓存与 `EventBus`。
+#[allow(clippy::too_many_lines)]
 async fn execute_command<B: MailBackend>(
     account_id: &AccountId,
     backend: &mut B,
@@ -798,6 +826,25 @@ async fn execute_command<B: MailBackend>(
         } => {
             let target = resolve_search_folder(account_id, backend, store, folder).await;
             let res = backend.search_messages(&target, &query, limit).await;
+            let err = res.as_ref().err().map(ToString::to_string);
+            let _ = reply.send(res);
+            err
+        }
+        ActorCommand::SetFlags {
+            folder,
+            uid,
+            seen,
+            flagged,
+            reply,
+        } => {
+            let res = backend.set_flags(&folder, uid, seen, flagged).await;
+            if res.is_ok()
+                && let Err(err) = store
+                    .update_message_flags(account_id.clone(), folder, uid, seen, flagged)
+                    .await
+            {
+                warn!(account = %account_id, uid = %uid, error = %err, "failed to update local message flags");
+            }
             let err = res.as_ref().err().map(ToString::to_string);
             let _ = reply.send(res);
             err
