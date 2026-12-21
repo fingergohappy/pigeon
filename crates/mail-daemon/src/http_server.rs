@@ -7,6 +7,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use mail_core::{AccountId, MailError, SecretValue};
 use mail_protocol::{
@@ -24,6 +25,12 @@ use crate::server::{ServerState, codec_error_to_rpc_error, dispatch_request};
 
 /// `HTTP` 请求头最大字节数（16 KiB，防止恶意慢速大头撑爆内存）。
 const MAX_HEADER_BYTES: usize = 16 * 1024;
+/// 单条 `HTTP` 请求读取超时（防止慢连接/半开连接永久占住 FD 和任务）。
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// `SSE` 心跳保活间隔（主动探测已断开的远端 TCP 连接并及时释放 FD）。
+const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+/// `accept()` 失败时的退避时间（防止 `EMFILE` 等错误触发零延迟空转打满 CPU）。
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
 /// `HTTP` 服务端运行时选项。
 #[derive(Debug, Clone)]
@@ -74,6 +81,7 @@ pub(crate) async fn http_accept_loop(
                     }
                     Err(err) => {
                         warn!(error = %err, "failed to accept http connection");
+                        tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                     }
                 }
             }
@@ -103,7 +111,14 @@ async fn handle_http_connection(
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 
-    let req = match read_http_request(&mut reader).await? {
+    let Ok(res) = tokio::time::timeout(HTTP_READ_TIMEOUT, read_http_request(&mut reader)).await
+    else {
+        debug!("http request read timed out");
+        return Ok(());
+    };
+    let req_res = res?;
+
+    let req = match req_res {
         Ok(r) => r,
         Err(ParseError::Eof) => return Ok(()),
         Err(ParseError::PayloadTooLarge) => {
@@ -158,7 +173,7 @@ async fn handle_http_connection(
                 return write_unauthorized(&mut write_half, cors_origin).await;
             }
             let account = parse_query_param(query, "account").and_then(|v| AccountId::new(v).ok());
-            handle_sse_events(&mut write_half, account, &state, cors_origin).await
+            handle_sse_events(&mut reader, &mut write_half, account, &state, cors_origin).await
         }
         ("GET", "/" | "/ui") if opts.external_ui.is_some() => {
             let resp = "HTTP/1.1 302 Found\r\nLocation: /ui/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -321,7 +336,10 @@ async fn handle_rpc(
 }
 
 /// 处理 `GET /events`：以标准 `SSE` (`text/event-stream`) 实时推送事件流。
+///
+/// 同时监听 `reader` EOF 与周期性 `: keepalive\n\n` 心跳，确保客户端断开后秒级释放 TCP FD 与协程。
 async fn handle_sse_events(
+    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
     write_half: &mut tokio::net::tcp::OwnedWriteHalf,
     account_filter: Option<AccountId>,
     state: &ServerState,
@@ -337,6 +355,12 @@ async fn handle_sse_events(
     write_half.write_all(header.as_bytes()).await?;
     write_half.flush().await?;
 
+    let mut discard = [0u8; 64];
+    let mut keepalive = tokio::time::interval(SSE_KEEPALIVE_INTERVAL);
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // 消费 t=0 的立即 tick，避免刚发完 `: connected` 又立刻多发一次心跳。
+    let _ = keepalive.tick().await;
+
     loop {
         tokio::select! {
             () = state.shutdown.cancelled() => {
@@ -346,6 +370,19 @@ async fn handle_sse_events(
                     }
                 }
                 break;
+            }
+            read_res = reader.read(&mut discard) => {
+                match read_res {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            _ = keepalive.tick() => {
+                if write_half.write_all(b": keepalive\n\n").await.is_err()
+                    || write_half.flush().await.is_err()
+                {
+                    break;
+                }
             }
             recv_res = rx.recv() => {
                 match recv_res {

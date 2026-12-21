@@ -1667,4 +1667,222 @@ var = "PW"
         handle.wait().await.unwrap();
         let _ = fs::remove_dir_all(&cfg_dir);
     }
+
+    #[tokio::test]
+    async fn sse_disconnect_releases_connection_without_waiting_for_shutdown() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let token = mail_core::SecretValue::new("sse-eof-tok");
+        let cfg = DaemonConfig::in_memory_http("127.0.0.1:0".to_owned(), Some(token.clone()));
+        let handle = start(cfg).await.unwrap();
+        let addr = handle.http_addr().unwrap();
+
+        let mut sse = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /events HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\n\r\n",
+            token.expose()
+        );
+        sse.write_all(req.as_bytes()).await.unwrap();
+        sse.flush().await.unwrap();
+
+        let mut buf = [0u8; 512];
+        let n = sse.read(&mut buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).contains(": connected"));
+
+        // 模拟浏览器断开 SSE 连接；服务端应通过 reader EOF 立即退出 SSE 任务。
+        drop(sse);
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        handle.shutdown();
+        tokio::time::timeout(std::time::Duration::from_secs(1), handle.wait())
+            .await
+            .expect("daemon should shut down immediately after SSE client disconnected")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn idle_interrupted_gracefully_when_command_arrives() {
+        use mail_core::MailBackend;
+        use std::collections::HashMap;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct CancelAwareIdleBackend {
+            in_idle: Arc<AtomicBool>,
+            interrupted_count: Arc<AtomicUsize>,
+        }
+
+        impl MailBackend for CancelAwareIdleBackend {
+            fn list_folders(
+                &mut self,
+            ) -> impl Future<Output = Result<Vec<mail_core::Folder>, MailError>> + Send
+            {
+                std::future::ready(Ok(Vec::new()))
+            }
+
+            fn fetch_summaries(
+                &mut self,
+                _folder: &FolderPath,
+                _limit: u32,
+                _offset: u32,
+            ) -> impl Future<Output = Result<Vec<MessageSummary>, MailError>> + Send {
+                std::future::ready(Ok(Vec::new()))
+            }
+
+            fn fetch_message(
+                &mut self,
+                folder: &FolderPath,
+                uid: MessageUid,
+            ) -> impl Future<Output = Result<MessageDetail, MailError>> + Send {
+                std::future::ready(Err(MailError::MessageNotFound {
+                    folder: folder.clone(),
+                    uid,
+                }))
+            }
+
+            fn save_draft(
+                &mut self,
+                _folder: Option<&FolderPath>,
+                _message: &OutgoingMessage,
+            ) -> impl Future<Output = Result<(FolderPath, MessageUid), MailError>> + Send
+            {
+                std::future::ready(Err(MailError::Internal("unused".to_owned())))
+            }
+
+            fn move_message(
+                &mut self,
+                _from: &FolderPath,
+                _uid: MessageUid,
+                _to: &FolderPath,
+            ) -> impl Future<Output = Result<Option<MessageUid>, MailError>> + Send {
+                std::future::ready(Ok(None))
+            }
+
+            fn append_message(
+                &mut self,
+                _folder: Option<&FolderPath>,
+                _raw_rfc5322: &[u8],
+            ) -> impl Future<Output = Result<(FolderPath, MessageUid), MailError>> + Send
+            {
+                std::future::ready(Err(MailError::Internal("unused".to_owned())))
+            }
+
+            fn sync_folder(
+                &mut self,
+                folder: &FolderPath,
+                _cursor: Option<&mail_core::SyncCursor>,
+            ) -> impl Future<Output = Result<mail_core::SyncReport, MailError>> + Send {
+                std::future::ready(Ok(mail_core::SyncReport {
+                    folder: folder.clone(),
+                    new_messages: Vec::new(),
+                    uid_validity_reset: false,
+                    cursor: mail_core::SyncCursor {
+                        folder: folder.clone(),
+                        uid_validity: mail_core::UidValidity::new(1).unwrap(),
+                        uid_next: MessageUid::new(1).unwrap(),
+                        highest_modseq: None,
+                    },
+                }))
+            }
+
+            fn idle_once(
+                &mut self,
+                _folder: &FolderPath,
+                _timeout: std::time::Duration,
+            ) -> impl Future<Output = Result<mail_core::IdleWakeup, MailError>> + Send {
+                std::future::ready(Ok(mail_core::IdleWakeup::Timeout))
+            }
+
+            fn idle_once_with_cancel(
+                &mut self,
+                _folder: &FolderPath,
+                _timeout: std::time::Duration,
+                cancel: Pin<Box<dyn Future<Output = ()> + Send>>,
+            ) -> impl Future<Output = Result<mail_core::IdleWakeup, MailError>> + Send {
+                let in_idle = Arc::clone(&self.in_idle);
+                let interrupted_count = Arc::clone(&self.interrupted_count);
+                async move {
+                    in_idle.store(true, Ordering::SeqCst);
+                    cancel.await;
+                    in_idle.store(false, Ordering::SeqCst);
+                    interrupted_count.fetch_add(1, Ordering::SeqCst);
+                    Ok(mail_core::IdleWakeup::Interrupted)
+                }
+            }
+
+            fn noop(&mut self) -> impl Future<Output = Result<(), MailError>> + Send {
+                std::future::ready(Ok(()))
+            }
+
+            fn search_messages(
+                &mut self,
+                _folder: &FolderPath,
+                _query: &str,
+                _limit: u32,
+            ) -> impl Future<Output = Result<Vec<MessageSummary>, MailError>> + Send {
+                std::future::ready(Ok(Vec::new()))
+            }
+        }
+
+        let in_idle = Arc::new(AtomicBool::new(false));
+        let interrupted_count = Arc::new(AtomicUsize::new(0));
+        let acc_id = AccountId::new("graceful").unwrap();
+        let sock = temp_socket_path("graceful-idle");
+        let _ = fs::remove_file(&sock);
+
+        let backend = CancelAwareIdleBackend {
+            in_idle: Arc::clone(&in_idle),
+            interrupted_count: Arc::clone(&interrupted_count),
+        };
+        let handle = start_with_registry(DaemonConfig::in_memory(sock.clone()), {
+            let acc_id = acc_id.clone();
+            move |store, event_bus, shutdown, tracker| {
+                let actor = spawn_account_actor_with_options(
+                    acc_id.clone(),
+                    backend,
+                    store.clone(),
+                    event_bus.clone(),
+                    shutdown.clone(),
+                    tracker,
+                    ActorOptions {
+                        idle_enabled: true,
+                        idle_timeout: std::time::Duration::from_secs(30),
+                        ..ActorOptions::default()
+                    },
+                );
+                let mut map = HashMap::new();
+                map.insert(acc_id, actor);
+                ActorRegistry::new(map, Vec::new())
+            }
+        })
+        .await
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !in_idle.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(in_idle.load(Ordering::SeqCst), "actor should enter idle");
+
+        let resp = send_request(&sock, 1, Request::ListFolders { account: acc_id }).await;
+        assert!(matches!(
+            resp.result,
+            ResponseResult::Ok {
+                data: Response::Folders(_)
+            }
+        ));
+        assert!(
+            interrupted_count.load(Ordering::SeqCst) >= 1,
+            "pending command must gracefully interrupt idle"
+        );
+
+        handle.shutdown();
+        tokio::time::timeout(std::time::Duration::from_secs(2), handle.wait())
+            .await
+            .expect("daemon should exit cleanly after graceful idle interrupt")
+            .unwrap();
+    }
 }

@@ -3,6 +3,8 @@
 //! [`ImapBackend`] 独占一个可选的 `ImapSession` 连接，外部通过 `AccountActor`
 //! 以 `&mut self` 串行访问，因此完全不需要 `Arc<Mutex<...>>`。
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -68,6 +70,25 @@ impl async_imap::Authenticator for XOAuth2Authenticator {
 
     fn process(&mut self, _data: &[u8]) -> Self::Response {
         self.payload.clone()
+    }
+}
+
+/// 单个常规 IMAP 读写/同步操作默认超时时间（防止半开连接永久挂死 Actor）。
+const IMAP_OP_TIMEOUT: Duration = Duration::from_secs(45);
+/// 轻量控制指令（`EXAMINE` / `NOOP` / `IDLE init` / `DONE`）默认超时时间。
+const IMAP_QUICK_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 为 IMAP 异步操作统一包装超时保护。
+async fn with_imap_timeout<T>(
+    dur: Duration,
+    op: &'static str,
+    fut: impl Future<Output = Result<T, MailError>>,
+) -> Result<T, MailError> {
+    match tokio::time::timeout(dur, fut).await {
+        Ok(res) => res,
+        Err(_) => Err(MailError::ConnectionFailed {
+            reason: format!("imap `{op}` timed out after {}s", dur.as_secs()),
+        }),
     }
 }
 
@@ -172,41 +193,55 @@ impl ImapBackend {
                     })?;
 
                 let mut client = async_imap::Client::new(tls_stream);
-                let _greeting =
-                    client
-                        .read_response()
-                        .await
-                        .map_err(|err| MailError::ProtocolError {
-                            protocol: "imap",
-                            reason: format!("failed to read server greeting: {err}"),
-                        })?;
-                let session = authenticate_client(
-                    client,
-                    &self.account_id,
-                    &self.config.username,
-                    &self.auth,
+                let _greeting = tokio::time::timeout(timeout, client.read_response())
+                    .await
+                    .map_err(|_| MailError::ConnectionFailed {
+                        reason: format!("imap TLS greeting timeout from `{addr}`"),
+                    })?
+                    .map_err(|err| MailError::ProtocolError {
+                        protocol: "imap",
+                        reason: format!("failed to read server greeting: {err}"),
+                    })?;
+                let session = tokio::time::timeout(
+                    timeout,
+                    authenticate_client(
+                        client,
+                        &self.account_id,
+                        &self.config.username,
+                        &self.auth,
+                    ),
                 )
-                .await?;
+                .await
+                .map_err(|_| MailError::ConnectionFailed {
+                    reason: format!("imap TLS auth timeout to `{addr}`"),
+                })??;
                 info!(account = %self.account_id, host = %self.config.host, "imap TLS login ok");
                 Ok(ImapSession::Tls(Box::new(session)))
             }
             ImapSecurity::Plaintext => {
                 let mut client = async_imap::Client::new(tcp);
-                let _greeting =
-                    client
-                        .read_response()
-                        .await
-                        .map_err(|err| MailError::ProtocolError {
-                            protocol: "imap",
-                            reason: format!("failed to read server greeting: {err}"),
-                        })?;
-                let session = authenticate_client(
-                    client,
-                    &self.account_id,
-                    &self.config.username,
-                    &self.auth,
+                let _greeting = tokio::time::timeout(timeout, client.read_response())
+                    .await
+                    .map_err(|_| MailError::ConnectionFailed {
+                        reason: format!("imap plaintext greeting timeout from `{addr}`"),
+                    })?
+                    .map_err(|err| MailError::ProtocolError {
+                        protocol: "imap",
+                        reason: format!("failed to read server greeting: {err}"),
+                    })?;
+                let session = tokio::time::timeout(
+                    timeout,
+                    authenticate_client(
+                        client,
+                        &self.account_id,
+                        &self.config.username,
+                        &self.auth,
+                    ),
                 )
-                .await?;
+                .await
+                .map_err(|_| MailError::ConnectionFailed {
+                    reason: format!("imap plaintext auth timeout to `{addr}`"),
+                })??;
                 info!(account = %self.account_id, host = %self.config.host, "imap plaintext login ok");
                 Ok(ImapSession::Plain(Box::new(session)))
             }
@@ -223,8 +258,12 @@ impl MailBackend for ImapBackend {
     async fn list_folders(&mut self) -> Result<Vec<Folder>, MailError> {
         let session = self.ensure_connected().await?;
         let res = match session {
-            ImapSession::Tls(s) => list_folders_inner(s).await,
-            ImapSession::Plain(s) => list_folders_inner(s).await,
+            ImapSession::Tls(s) => {
+                with_imap_timeout(IMAP_OP_TIMEOUT, "list_folders", list_folders_inner(s)).await
+            }
+            ImapSession::Plain(s) => {
+                with_imap_timeout(IMAP_OP_TIMEOUT, "list_folders", list_folders_inner(s)).await
+            }
         };
         if res.is_err() {
             self.reset_session();
@@ -240,8 +279,22 @@ impl MailBackend for ImapBackend {
     ) -> Result<Vec<MessageSummary>, MailError> {
         let session = self.ensure_connected().await?;
         let res = match session {
-            ImapSession::Tls(s) => fetch_summaries_inner(s, folder, limit, offset).await,
-            ImapSession::Plain(s) => fetch_summaries_inner(s, folder, limit, offset).await,
+            ImapSession::Tls(s) => {
+                with_imap_timeout(
+                    IMAP_OP_TIMEOUT,
+                    "fetch_summaries",
+                    fetch_summaries_inner(s, folder, limit, offset),
+                )
+                .await
+            }
+            ImapSession::Plain(s) => {
+                with_imap_timeout(
+                    IMAP_OP_TIMEOUT,
+                    "fetch_summaries",
+                    fetch_summaries_inner(s, folder, limit, offset),
+                )
+                .await
+            }
         };
         if res.is_err() {
             self.reset_session();
@@ -256,8 +309,22 @@ impl MailBackend for ImapBackend {
     ) -> Result<MessageDetail, MailError> {
         let session = self.ensure_connected().await?;
         let res = match session {
-            ImapSession::Tls(s) => fetch_message_inner(s, folder, uid).await,
-            ImapSession::Plain(s) => fetch_message_inner(s, folder, uid).await,
+            ImapSession::Tls(s) => {
+                with_imap_timeout(
+                    IMAP_OP_TIMEOUT,
+                    "fetch_message",
+                    fetch_message_inner(s, folder, uid),
+                )
+                .await
+            }
+            ImapSession::Plain(s) => {
+                with_imap_timeout(
+                    IMAP_OP_TIMEOUT,
+                    "fetch_message",
+                    fetch_message_inner(s, folder, uid),
+                )
+                .await
+            }
         };
         if res.is_err() {
             self.reset_session();
@@ -288,8 +355,22 @@ impl MailBackend for ImapBackend {
 
         let session = self.ensure_connected().await?;
         let res = match session {
-            ImapSession::Tls(s) => append_draft_inner(s, &target_folder, &raw_draft).await,
-            ImapSession::Plain(s) => append_draft_inner(s, &target_folder, &raw_draft).await,
+            ImapSession::Tls(s) => {
+                with_imap_timeout(
+                    IMAP_OP_TIMEOUT,
+                    "save_draft",
+                    append_draft_inner(s, &target_folder, &raw_draft),
+                )
+                .await
+            }
+            ImapSession::Plain(s) => {
+                with_imap_timeout(
+                    IMAP_OP_TIMEOUT,
+                    "save_draft",
+                    append_draft_inner(s, &target_folder, &raw_draft),
+                )
+                .await
+            }
         };
         if res.is_err() {
             self.reset_session();
@@ -305,8 +386,22 @@ impl MailBackend for ImapBackend {
     ) -> Result<Option<MessageUid>, MailError> {
         let session = self.ensure_connected().await?;
         let res = match session {
-            ImapSession::Tls(s) => move_message_inner(s, from, uid, to).await,
-            ImapSession::Plain(s) => move_message_inner(s, from, uid, to).await,
+            ImapSession::Tls(s) => {
+                with_imap_timeout(
+                    IMAP_OP_TIMEOUT,
+                    "move_message",
+                    move_message_inner(s, from, uid, to),
+                )
+                .await
+            }
+            ImapSession::Plain(s) => {
+                with_imap_timeout(
+                    IMAP_OP_TIMEOUT,
+                    "move_message",
+                    move_message_inner(s, from, uid, to),
+                )
+                .await
+            }
         };
         if res.is_err() {
             self.reset_session();
@@ -333,10 +428,20 @@ impl MailBackend for ImapBackend {
         let session = self.ensure_connected().await?;
         let res = match session {
             ImapSession::Tls(s) => {
-                append_with_flags_inner(s, &target_folder, "(\\Seen)", raw_rfc5322).await
+                with_imap_timeout(
+                    IMAP_OP_TIMEOUT,
+                    "append_message",
+                    append_with_flags_inner(s, &target_folder, "(\\Seen)", raw_rfc5322),
+                )
+                .await
             }
             ImapSession::Plain(s) => {
-                append_with_flags_inner(s, &target_folder, "(\\Seen)", raw_rfc5322).await
+                with_imap_timeout(
+                    IMAP_OP_TIMEOUT,
+                    "append_message",
+                    append_with_flags_inner(s, &target_folder, "(\\Seen)", raw_rfc5322),
+                )
+                .await
             }
         };
         if res.is_err() {
@@ -352,8 +457,22 @@ impl MailBackend for ImapBackend {
     ) -> Result<SyncReport, MailError> {
         let session = self.ensure_connected().await?;
         let res = match session {
-            ImapSession::Tls(s) => sync_folder_inner(s, folder, cursor).await,
-            ImapSession::Plain(s) => sync_folder_inner(s, folder, cursor).await,
+            ImapSession::Tls(s) => {
+                with_imap_timeout(
+                    IMAP_OP_TIMEOUT,
+                    "sync_folder",
+                    sync_folder_inner(s, folder, cursor),
+                )
+                .await
+            }
+            ImapSession::Plain(s) => {
+                with_imap_timeout(
+                    IMAP_OP_TIMEOUT,
+                    "sync_folder",
+                    sync_folder_inner(s, folder, cursor),
+                )
+                .await
+            }
         };
         if res.is_err() {
             self.reset_session();
@@ -366,8 +485,18 @@ impl MailBackend for ImapBackend {
         folder: &FolderPath,
         timeout: Duration,
     ) -> Result<IdleWakeup, MailError> {
+        self.idle_once_with_cancel(folder, timeout, Box::pin(std::future::pending()))
+            .await
+    }
+
+    async fn idle_once_with_cancel(
+        &mut self,
+        folder: &FolderPath,
+        timeout: Duration,
+        cancel: Pin<Box<dyn Future<Output = ()> + Send>>,
+    ) -> Result<IdleWakeup, MailError> {
         // 先确保已连接，再用 `Option::take()` 取出会话所有权交给 `session.idle()`，
-        // 结束后通过 `done().await` 再把会话放回 `self.session`（经典 Rust 所有权流转）。
+        // 结束后通过带超时的 `done().await` 再把会话放回 `self.session`，实现无重连复用。
         let _ = self.ensure_connected().await?;
         let Some(owned_session) = self.session.take() else {
             return Ok(IdleWakeup::Disconnected);
@@ -375,12 +504,16 @@ impl MailBackend for ImapBackend {
 
         match owned_session {
             ImapSession::Tls(mut s) => {
-                if s.examine(folder.as_str()).await.is_err() {
+                let examined =
+                    tokio::time::timeout(IMAP_QUICK_TIMEOUT, s.examine(folder.as_str())).await;
+                if !matches!(examined, Ok(Ok(_))) {
                     return Ok(IdleWakeup::Disconnected);
                 }
-                match run_idle_inner(*s, timeout).await {
-                    Ok((session, wakeup)) => {
-                        self.session = Some(ImapSession::Tls(Box::new(session)));
+                match run_idle_inner(*s, timeout, cancel).await {
+                    Ok((maybe_session, wakeup)) => {
+                        if let Some(session) = maybe_session {
+                            self.session = Some(ImapSession::Tls(Box::new(session)));
+                        }
                         Ok(wakeup)
                     }
                     Err(err) => {
@@ -390,12 +523,16 @@ impl MailBackend for ImapBackend {
                 }
             }
             ImapSession::Plain(mut s) => {
-                if s.examine(folder.as_str()).await.is_err() {
+                let examined =
+                    tokio::time::timeout(IMAP_QUICK_TIMEOUT, s.examine(folder.as_str())).await;
+                if !matches!(examined, Ok(Ok(_))) {
                     return Ok(IdleWakeup::Disconnected);
                 }
-                match run_idle_inner(*s, timeout).await {
-                    Ok((session, wakeup)) => {
-                        self.session = Some(ImapSession::Plain(Box::new(session)));
+                match run_idle_inner(*s, timeout, cancel).await {
+                    Ok((maybe_session, wakeup)) => {
+                        if let Some(session) = maybe_session {
+                            self.session = Some(ImapSession::Plain(Box::new(session)));
+                        }
                         Ok(wakeup)
                     }
                     Err(err) => {
@@ -410,8 +547,18 @@ impl MailBackend for ImapBackend {
     async fn noop(&mut self) -> Result<(), MailError> {
         let session = self.ensure_connected().await?;
         let res = match session {
-            ImapSession::Tls(s) => s.noop().await.map_err(imap_err),
-            ImapSession::Plain(s) => s.noop().await.map_err(imap_err),
+            ImapSession::Tls(s) => {
+                with_imap_timeout(IMAP_QUICK_TIMEOUT, "noop", async {
+                    s.noop().await.map_err(imap_err)
+                })
+                .await
+            }
+            ImapSession::Plain(s) => {
+                with_imap_timeout(IMAP_QUICK_TIMEOUT, "noop", async {
+                    s.noop().await.map_err(imap_err)
+                })
+                .await
+            }
         };
         if res.is_err() {
             self.reset_session();
@@ -437,8 +584,22 @@ impl MailBackend for ImapBackend {
         }
         let session = self.ensure_connected().await?;
         let res = match session {
-            ImapSession::Tls(s) => search_messages_inner(s, folder, trimmed, limit).await,
-            ImapSession::Plain(s) => search_messages_inner(s, folder, trimmed, limit).await,
+            ImapSession::Tls(s) => {
+                with_imap_timeout(
+                    IMAP_OP_TIMEOUT,
+                    "search_messages",
+                    search_messages_inner(s, folder, trimmed, limit),
+                )
+                .await
+            }
+            ImapSession::Plain(s) => {
+                with_imap_timeout(
+                    IMAP_OP_TIMEOUT,
+                    "search_messages",
+                    search_messages_inner(s, folder, trimmed, limit),
+                )
+                .await
+            }
         };
         if res.is_err() {
             self.reset_session();
@@ -818,25 +979,68 @@ where
     })
 }
 
-/// 泛型执行单轮 `IMAP IDLE` 等待并归还会话所有权。
+/// 泛型执行单轮可优雅打断的 `IMAP IDLE` 等待，并尽量通过 `DONE` 归还会话所有权。
 async fn run_idle_inner<T>(
     session: Session<T>,
     timeout: Duration,
-) -> Result<(Session<T>, IdleWakeup), MailError>
+    cancel: Pin<Box<dyn Future<Output = ()> + Send>>,
+) -> Result<(Option<Session<T>>, IdleWakeup), MailError>
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
     let mut handle = session.idle();
-    handle.init().await.map_err(imap_err)?;
-    let (wait_fut, _interrupt) = handle.wait_with_timeout(timeout);
-    let resp = wait_fut.await.map_err(imap_err)?;
-    let session = handle.done().await.map_err(imap_err)?;
+    tokio::time::timeout(IMAP_QUICK_TIMEOUT, handle.init())
+        .await
+        .map_err(|_| MailError::ConnectionFailed {
+            reason: format!(
+                "imap `IDLE init` timed out after {}s",
+                IMAP_QUICK_TIMEOUT.as_secs()
+            ),
+        })?
+        .map_err(imap_err)?;
+
+    let (wait_outcome, interrupted) = {
+        let (wait_fut, interrupt) = handle.wait_with_timeout(timeout);
+        tokio::select! {
+            biased;
+            () = cancel => {
+                drop(interrupt);
+                (None, true)
+            }
+            res = wait_fut => (Some(res), false),
+        }
+    };
+
+    if interrupted {
+        let done_res = tokio::time::timeout(IMAP_QUICK_TIMEOUT, handle.done()).await;
+        return match done_res {
+            Ok(Ok(session)) => Ok((Some(session), IdleWakeup::Interrupted)),
+            _ => Ok((None, IdleWakeup::Interrupted)),
+        };
+    }
+
+    let resp = match wait_outcome {
+        Some(Ok(r)) => r,
+        Some(Err(err)) => return Err(imap_err(err)),
+        None => return Ok((None, IdleWakeup::Interrupted)),
+    };
+
+    // `async-imap` 0.12 在底层流读到 EOF 时返回 `ManualInterrupt`（我们未主动触发 stop_token），
+    // 此时绝不能再对死连接发 `DONE`。
+    if matches!(resp, IdleResponse::ManualInterrupt) {
+        return Ok((None, IdleWakeup::Disconnected));
+    }
 
     let wakeup = match resp {
         IdleResponse::NewData(_) => IdleWakeup::MailboxChanged,
         IdleResponse::Timeout | IdleResponse::ManualInterrupt => IdleWakeup::Timeout,
     };
-    Ok((session, wakeup))
+
+    let done_res = tokio::time::timeout(IMAP_QUICK_TIMEOUT, handle.done()).await;
+    match done_res {
+        Ok(Ok(session)) => Ok((Some(session), wakeup)),
+        _ => Ok((None, IdleWakeup::Disconnected)),
+    }
 }
 
 /// 构造安全的 IMAP `UID SEARCH` 查询参数。

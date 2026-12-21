@@ -264,6 +264,8 @@ pub enum IdleWakeup {
     MailboxChanged,
     /// 到达超时窗口（正常轮转，可发送 `NOOP` 保活检测半开连接）。
     Timeout,
+    /// 被外部命令或退出信号优雅打断（会话可继续复用，无需触发 `NOOP` 或退避）。
+    Interrupted,
     /// 连接断开或后端暂不支持推送。
     Disconnected,
 }

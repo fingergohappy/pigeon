@@ -79,6 +79,42 @@ pub trait MailBackend: Send {
         timeout: Duration,
     ) -> impl Future<Output = Result<IdleWakeup, MailError>> + Send;
 
+    /// 进入一次可外部优雅打断的推送等待（收到 `cancel` 时返回 `Ok(IdleWakeup::Interrupted)`）。
+    ///
+    /// 默认实现通过零 `unsafe` 的 `Pin<Box<_>>` 轮询包装 [`Self::idle_once`]；
+    /// `ImapBackend` 等长连接后端可覆写本方法，在打断时发送 `DONE` 以复用 TLS 会话。
+    fn idle_once_with_cancel(
+        &mut self,
+        folder: &FolderPath,
+        timeout: Duration,
+        cancel: Pin<Box<dyn Future<Output = ()> + Send>>,
+    ) -> impl Future<Output = Result<IdleWakeup, MailError>> + Send {
+        struct CancelableIdle<F> {
+            idle: Pin<Box<F>>,
+            cancel: Pin<Box<dyn Future<Output = ()> + Send>>,
+        }
+
+        impl<F: Future<Output = Result<IdleWakeup, MailError>>> Future for CancelableIdle<F> {
+            type Output = Result<IdleWakeup, MailError>;
+
+            fn poll(
+                self: Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Self::Output> {
+                let this = self.get_mut();
+                if this.cancel.as_mut().poll(cx).is_ready() {
+                    return std::task::Poll::Ready(Ok(IdleWakeup::Interrupted));
+                }
+                this.idle.as_mut().poll(cx)
+            }
+        }
+
+        CancelableIdle {
+            idle: Box::pin(self.idle_once(folder, timeout)),
+            cancel,
+        }
+    }
+
     /// 发送轻量心跳（如 IMAP `NOOP`）以主动探测 TCP 半开假死连接。
     fn noop(&mut self) -> impl Future<Output = Result<(), MailError>> + Send;
 

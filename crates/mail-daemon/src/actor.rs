@@ -17,7 +17,7 @@ use mail_core::{
 };
 use mail_protocol::{AccountConnectionState, AccountRuntimeStatus, Event};
 use mail_store::AsyncMailStore;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, warn};
@@ -51,7 +51,8 @@ impl Default for ActorOptions {
             idle_enabled: false,
             initial_sync: false,
             idle_folder: FolderPath::new("INBOX").unwrap_or_else(|_| unreachable!()),
-            idle_timeout: Duration::from_secs(600),
+            // 缩短至 4 分钟，避免被 NAT / Mihomo Fake-IP TUN 静默掐断成半开连接。
+            idle_timeout: Duration::from_secs(240),
             initial_backoff: Duration::from_secs(2),
             max_backoff: Duration::from_secs(300),
         }
@@ -103,6 +104,7 @@ enum ActorCommand {
 pub struct AccountHandle {
     account_id: AccountId,
     tx: mpsc::Sender<ActorCommand>,
+    cmd_notify: Arc<Notify>,
     status_rx: watch::Receiver<AccountRuntimeStatus>,
 }
 
@@ -218,11 +220,13 @@ impl AccountHandle {
         self.recv_reply(rx).await
     }
 
-    /// 向 Actor 队列发送命令。
+    /// 向 Actor 队列发送命令，并立即唤醒可能处于 `IDLE` 中的 Actor。
     async fn send_cmd(&self, cmd: ActorCommand) -> Result<(), MailError> {
         self.tx.send(cmd).await.map_err(|_| {
             MailError::Internal(format!("account actor `{}` has stopped", self.account_id))
-        })
+        })?;
+        self.cmd_notify.notify_one();
+        Ok(())
     }
 
     /// 等待 `oneshot` 应答结果。
@@ -362,6 +366,8 @@ where
     B: MailBackend + 'static,
 {
     let (tx, mut rx) = mpsc::channel::<ActorCommand>(ACTOR_QUEUE_CAPACITY);
+    let cmd_notify = Arc::new(Notify::new());
+    let cmd_notify_task = Arc::clone(&cmd_notify);
     let initial = AccountRuntimeStatus {
         account: account_id.clone(),
         state: AccountConnectionState::Disconnected,
@@ -377,6 +383,11 @@ where
         let mut idle_folder = options.idle_folder.clone();
 
         loop {
+            if shutdown.is_cancelled() {
+                debug!(account = %account_id, "account actor stopping due to shutdown");
+                break;
+            }
+
             // 先非阻塞优先处理 CLI 命令，保证交互请求不会被 `IDLE` 饿死。
             while let Ok(cmd) = rx.try_recv() {
                 set_state(
@@ -406,6 +417,16 @@ where
                         Some(msg),
                     ),
                 }
+            }
+
+            // 清理已处理命令遗留的 notify permit，若期间又有新命令入队则立即回到顶部处理。
+            tokio::select! {
+                biased;
+                () = cmd_notify_task.notified() => {}
+                () = std::future::ready(()) => {}
+            }
+            if !rx.is_empty() {
+                continue;
             }
 
             if !options.idle_enabled {
@@ -472,50 +493,99 @@ where
                 }
             }
 
-            // 进入一轮 `IDLE` 实时推送监听，同时监听退出令牌和 CLI 命令。
-            tokio::select! {
-                () = shutdown.cancelled() => {
-                    debug!(account = %account_id, "account actor stopping due to shutdown");
-                    break;
-                }
-                maybe_cmd = rx.recv() => {
-                    let Some(cmd) = maybe_cmd else { break; };
-                    handle_single_cmd(&account_id, &mut backend, &store, &event_bus, &status_tx, cmd).await;
-                }
-                idle_res = backend.idle_once(&idle_folder, options.idle_timeout) => {
-                    match idle_res {
-                        Ok(IdleWakeup::MailboxChanged) => {
-                            if let Err(err) = reconcile_folder(&account_id, &mut backend, &store, &event_bus, &idle_folder).await {
-                                let delay = backoff.next_delay();
-                                pending_backoff = Some(delay);
-                                set_state(&account_id, &status_tx, &event_bus, AccountConnectionState::Error, Some(err.to_string()));
-                            } else {
-                                backoff.reset();
-                                set_state(&account_id, &status_tx, &event_bus, AccountConnectionState::Idle, None);
-                            }
-                        }
-                        Ok(IdleWakeup::Timeout) => {
-                            // 超时后发一条轻量 `NOOP` 主动探测半开假死连接。
-                            if let Err(err) = backend.noop().await {
-                                let delay = backoff.next_delay();
-                                pending_backoff = Some(delay);
-                                set_state(&account_id, &status_tx, &event_bus, AccountConnectionState::Error, Some(err.to_string()));
-                            } else {
-                                backoff.reset();
-                                set_state(&account_id, &status_tx, &event_bus, AccountConnectionState::Idle, None);
-                            }
-                        }
-                        Ok(IdleWakeup::Disconnected) => {
-                            let delay = backoff.next_delay();
-                            pending_backoff = Some(delay);
-                            set_state(&account_id, &status_tx, &event_bus, AccountConnectionState::Error, Some("idle disconnected".to_owned()));
-                        }
-                        Err(err) => {
-                            let delay = backoff.next_delay();
-                            pending_backoff = Some(delay);
-                            set_state(&account_id, &status_tx, &event_bus, AccountConnectionState::Error, Some(err.to_string()));
-                        }
+            if shutdown.is_cancelled() {
+                debug!(account = %account_id, "account actor stopping due to shutdown");
+                break;
+            }
+            if !rx.is_empty() {
+                continue;
+            }
+
+            // 进入一轮可优雅打断的 `IDLE` 监听：收到命令或退出信号时先发 `DONE` 归还 TLS 会话。
+            let cancel_shutdown = shutdown.clone();
+            let cancel_notify = Arc::clone(&cmd_notify_task);
+            let cancel_fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+                Box::pin(async move {
+                    tokio::select! {
+                        () = cancel_shutdown.cancelled() => {}
+                        () = cancel_notify.notified() => {}
                     }
+                });
+
+            match backend
+                .idle_once_with_cancel(&idle_folder, options.idle_timeout, cancel_fut)
+                .await
+            {
+                Ok(IdleWakeup::Interrupted) => {}
+                Ok(IdleWakeup::MailboxChanged) => {
+                    if let Err(err) =
+                        reconcile_folder(&account_id, &mut backend, &store, &event_bus, &idle_folder)
+                            .await
+                    {
+                        let delay = backoff.next_delay();
+                        pending_backoff = Some(delay);
+                        set_state(
+                            &account_id,
+                            &status_tx,
+                            &event_bus,
+                            AccountConnectionState::Error,
+                            Some(err.to_string()),
+                        );
+                    } else {
+                        backoff.reset();
+                        set_state(
+                            &account_id,
+                            &status_tx,
+                            &event_bus,
+                            AccountConnectionState::Idle,
+                            None,
+                        );
+                    }
+                }
+                Ok(IdleWakeup::Timeout) => {
+                    // 超时后发一条轻量 `NOOP` 主动探测半开假死连接。
+                    if let Err(err) = backend.noop().await {
+                        let delay = backoff.next_delay();
+                        pending_backoff = Some(delay);
+                        set_state(
+                            &account_id,
+                            &status_tx,
+                            &event_bus,
+                            AccountConnectionState::Error,
+                            Some(err.to_string()),
+                        );
+                    } else {
+                        backoff.reset();
+                        set_state(
+                            &account_id,
+                            &status_tx,
+                            &event_bus,
+                            AccountConnectionState::Idle,
+                            None,
+                        );
+                    }
+                }
+                Ok(IdleWakeup::Disconnected) => {
+                    let delay = backoff.next_delay();
+                    pending_backoff = Some(delay);
+                    set_state(
+                        &account_id,
+                        &status_tx,
+                        &event_bus,
+                        AccountConnectionState::Error,
+                        Some("idle disconnected".to_owned()),
+                    );
+                }
+                Err(err) => {
+                    let delay = backoff.next_delay();
+                    pending_backoff = Some(delay);
+                    set_state(
+                        &account_id,
+                        &status_tx,
+                        &event_bus,
+                        AccountConnectionState::Error,
+                        Some(err.to_string()),
+                    );
                 }
             }
         }
@@ -532,6 +602,7 @@ where
     AccountHandle {
         account_id: handle_id,
         tx,
+        cmd_notify,
         status_rx,
     }
 }

@@ -44,6 +44,10 @@ use crate::secret_store::MultiBackendSecretStore;
 
 /// 优雅退出时等待在途连接排空的超时时间。
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// 单条 Unix Socket 请求行读取超时。
+const UNIX_READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// `accept()` 失败时的退避时间（防止 `EMFILE` 等错误触发零延迟空转打满 CPU）。
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
 /// RAII 守卫：在 Daemon 退出或任务被 Drop 时自动清理 Socket 文件。
 struct SocketGuard {
@@ -763,6 +767,7 @@ async fn accept_loop(
                     }
                     Err(err) => {
                         warn!(error = %err, "failed to accept client connection");
+                        tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                     }
                 }
             }
@@ -776,8 +781,17 @@ async fn handle_connection(stream: UnixStream, state: Arc<ServerState>) -> io::R
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 
-    // 1. 带上限地读取一行 NDJSON，防止恶意/异常大包撑爆内存。
-    let raw_line = match read_bounded_line(&mut reader).await? {
+    // 1. 带上限与超时地读取一行 NDJSON，防止恶意/异常大包或挂起连接占用资源。
+    let raw_line =
+        match tokio::time::timeout(UNIX_READ_TIMEOUT, read_bounded_line(&mut reader)).await {
+            Ok(Ok(line)) => line,
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
+                debug!("unix client request read timed out");
+                return Ok(());
+            }
+        };
+    let raw_line = match raw_line {
         ReadLine::Eof => return Ok(()),
         ReadLine::TooLarge { size } => {
             let err = RpcError {
