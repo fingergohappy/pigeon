@@ -24,6 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  bootstrapProfileFromHash,
   loadActiveProfileId,
   loadProfiles,
   PigeonApiError,
@@ -181,7 +182,10 @@ function ListSkeleton() {
 export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => loadTheme());
   const [prefs, setPrefs] = useState<UserPreferences>(() => loadPrefs());
-  const [profiles, setProfiles] = useState<ServerProfile[]>(() => loadProfiles());
+  const [profiles, setProfiles] = useState<ServerProfile[]>(() => {
+    bootstrapProfileFromHash();
+    return loadProfiles();
+  });
   const [activeProfileId, setActiveProfileId] = useState<string>(() =>
     loadActiveProfileId(loadProfiles()),
   );

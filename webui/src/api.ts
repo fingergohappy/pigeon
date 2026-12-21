@@ -55,6 +55,52 @@ export function saveActiveProfileId(id: string): void {
   localStorage.setItem(ACTIVE_KEY, id);
 }
 
+/**
+ * 支持通过 `#token=...&url=...&name=...` URL Fragment 一键自动配置节点并立即清除地址栏敏感参数。
+ */
+export function bootstrapProfileFromHash(): void {
+  if (typeof window === 'undefined' || !window.location.hash) return;
+  try {
+    const rawHash = window.location.hash.replace(/^#/, '');
+    const params = new URLSearchParams(rawHash);
+    const token = params.get('token')?.trim();
+    if (!token) return;
+
+    const url = (params.get('url')?.trim() || defaultBaseUrl()).replace(/\/+$/, '');
+    const providedName = params.get('name')?.trim();
+    const profiles = loadProfiles();
+
+    const norm = (s: string) => s.trim().replace(/\/+$/, '');
+    let target =
+      profiles.find((p) => norm(p.url) === url) ??
+      profiles.find((p) => p.id === 'local-default' && !p.token.trim());
+
+    if (target) {
+      target.token = token;
+      target.url = url;
+      if (providedName) {
+        target.name = providedName;
+      } else if (target.name === '本机 Daemon') {
+        target.name = 'Mac mini';
+      }
+    } else {
+      target = {
+        id: `node-${Date.now()}`,
+        name: providedName || 'Mac mini',
+        url,
+        token,
+      };
+      profiles.push(target);
+    }
+
+    saveProfiles(profiles);
+    saveActiveProfileId(target.id);
+    window.history.replaceState(null, '', window.location.pathname + window.location.search);
+  } catch {
+    // 忽略异常 hash
+  }
+}
+
 export async function checkHealth(url: string): Promise<{ status: string; pid: number }> {
   const clean = url.trim().replace(/\/+$/, '');
   const resp = await fetch(`${clean}/healthz`);
