@@ -20,7 +20,7 @@ jobs:
           - artifact_name: linux-arm64
             os: ubuntu-22.04
             target: aarch64-unknown-linux-gnu
-            apt_pkg: gcc-aarch64-linux-gnu
+            apt_pkg: "gcc-aarch64-linux-gnu libc6-dev-arm64-cross"
             linker_env: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER
             cc_env: CC_aarch64_unknown_linux_gnu
             ar_env: AR_aarch64_unknown_linux_gnu
@@ -29,7 +29,7 @@ jobs:
           - artifact_name: linux-armv7
             os: ubuntu-22.04
             target: armv7-unknown-linux-gnueabihf
-            apt_pkg: gcc-arm-linux-gnueabihf
+            apt_pkg: "gcc-arm-linux-gnueabihf libc6-dev-armhf-cross"
             linker_env: CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER
             cc_env: CC_armv7_unknown_linux_gnueabihf
             ar_env: AR_armv7_unknown_linux_gnueabihf
@@ -39,7 +39,7 @@ jobs:
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
           - artifact_name: macos-arm64
-            os: macos-14
+            os: macos-15
             target: aarch64-apple-darwin
 
     steps:
@@ -57,7 +57,7 @@ jobs:
         if: matrix.apt_pkg != ''
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends "${{ matrix.apt_pkg }}"
+          sudo apt-get install -y --no-install-recommends ${{ matrix.apt_pkg }}
 
       - name: Build release binary
         shell: bash
