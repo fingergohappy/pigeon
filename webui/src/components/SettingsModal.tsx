@@ -17,6 +17,8 @@ interface Props {
   accounts?: AccountSummary[];
   onChangeTheme: (mode: ThemeMode) => void;
   onChangePrefs: (next: UserPreferences) => void;
+  onConfigureAccount?: (accountId: string) => void;
+  onAddAccount?: () => void;
   onClose: () => void;
 }
 
@@ -69,6 +71,8 @@ export function SettingsModal({
   accounts = [],
   onChangeTheme,
   onChangePrefs,
+  onConfigureAccount,
+  onAddAccount,
   onClose,
 }: Props) {
   const titleId = useId();
@@ -254,14 +258,34 @@ export function SettingsModal({
 
           {activeTab === 'accounts' && (
             accounts.length === 0 ? (
-              <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-canvas)] px-4 py-10 text-center text-xs text-[var(--text-muted)]">
-                暂未接入邮箱账号，可在「邮箱账号」中添加
+              <div className="space-y-3 rounded-xl border border-[var(--border)] bg-[var(--bg-canvas)] px-4 py-10 text-center">
+                <p className="text-xs text-[var(--text-muted)]">暂未接入邮箱账号</p>
+                {onAddAccount && (
+                  <button
+                    type="button"
+                    onClick={onAddAccount}
+                    className="cursor-pointer rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-[var(--accent-hover)]"
+                  >
+                    添加邮箱
+                  </button>
+                )}
               </div>
             ) : (
               <div>
-                <p className="mb-2.5 px-1 text-[11.5px] text-[var(--text-muted)]">
-                  点击邮箱名称可修改显示名，右侧按钮可切换卡片颜色
-                </p>
+                <div className="mb-2.5 flex items-center justify-between gap-2 px-1">
+                  <p className="text-[11.5px] text-[var(--text-muted)]">
+                    点击名称改名，点击「配置」更新授权码或服务器
+                  </p>
+                  {onAddAccount && (
+                    <button
+                      type="button"
+                      onClick={onAddAccount}
+                      className="shrink-0 cursor-pointer text-[11.5px] font-medium text-[var(--accent-text)] hover:underline"
+                    >
+                      + 添加邮箱
+                    </button>
+                  )}
+                </div>
                 <div className="divide-y divide-[var(--border)] rounded-xl border border-[var(--border)] bg-[var(--bg-canvas)]">
                   {accounts.map((acc) => {
                     const accTone = getAccountTone(acc.id, prefs.accountColors);
@@ -315,25 +339,36 @@ export function SettingsModal({
                             </div>
                           </div>
 
-                          <button
-                            type="button"
-                            aria-expanded={isColorOpen}
-                            aria-label={`${displayLabel} 颜色：${accTone.label}`}
-                            onClick={() => setExpandedColorId(isColorOpen ? null : acc.id)}
-                            className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)]/55 px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-                          >
-                            <span
-                              className="h-2.5 w-2.5 shrink-0 rounded-full"
-                              style={{ backgroundColor: accTone.dot }}
-                              aria-hidden="true"
-                            />
-                            <span>{accTone.label}</span>
-                            <ChevronDown
-                              className={`h-3.5 w-3.5 text-[var(--text-muted)] transition-transform ${
-                                isColorOpen ? 'rotate-180' : ''
-                              }`}
-                            />
-                          </button>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <button
+                              type="button"
+                              aria-expanded={isColorOpen}
+                              aria-label={`${displayLabel} 颜色：${accTone.label}`}
+                              onClick={() => setExpandedColorId(isColorOpen ? null : acc.id)}
+                              className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)]/55 px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                            >
+                              <span
+                                className="h-2.5 w-2.5 shrink-0 rounded-full"
+                                style={{ backgroundColor: accTone.dot }}
+                                aria-hidden="true"
+                              />
+                              <span>{accTone.label}</span>
+                              <ChevronDown
+                                className={`h-3.5 w-3.5 text-[var(--text-muted)] transition-transform ${
+                                  isColorOpen ? 'rotate-180' : ''
+                                }`}
+                              />
+                            </button>
+                            {onConfigureAccount && (
+                              <button
+                                type="button"
+                                onClick={() => onConfigureAccount(acc.id)}
+                                className="shrink-0 cursor-pointer rounded-lg border border-[var(--border)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                              >
+                                配置
+                              </button>
+                            )}
+                          </div>
                         </div>
 
                         {isColorOpen && (

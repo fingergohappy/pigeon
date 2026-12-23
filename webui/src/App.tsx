@@ -244,8 +244,17 @@ export default function App() {
 
   const [showConnModal, setShowConnModal] = useState(false);
   const [showAccountsModal, setShowAccountsModal] = useState(false);
+  const [configAccountId, setConfigAccountId] = useState<string | null>(null);
   const [accountPreset, setAccountPreset] = useState<string>('gmail');
   const [showSettingsModal, setShowSettingsModal] = useState(false);
+
+  const openAccountConfig = (accountId?: string | null, preset = 'gmail') => {
+    setShowSettingsModal(false);
+    setMobileMenuOpen(false);
+    setConfigAccountId(accountId ?? null);
+    setAccountPreset(preset);
+    setShowAccountsModal(true);
+  };
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [status, setStatus] = useState<DaemonStatus | null>(null);
@@ -1216,10 +1225,7 @@ export default function App() {
             <span className="text-[11px] font-medium text-[var(--text-muted)]">邮箱账号</span>
             <button
               type="button"
-              onClick={() => {
-                setShowAccountsModal(true);
-                setMobileMenuOpen(false);
-              }}
+              onClick={() => openAccountConfig(null)}
               aria-label="配置邮箱"
               title="配置邮箱"
               className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -1257,43 +1263,58 @@ export default function App() {
             const accTone = getAccountTone(acc.id, prefs.accountColors);
             const accLabel = getAccountLabel(acc, prefs.accountLabels);
             return (
-              <button
+              <div
                 key={acc.id}
-                type="button"
-                title={`${accLabel} (${acc.email.address}) · ${accountStateLabel(st)}`}
-                onClick={() => {
-                  setActiveAccount(acc.id);
-                  if (view === 'outbox') setView('all');
-                  detailReqSeqRef.current++;
-                  setSelectedSummary(null);
-                  setSelectedDetail(null);
-                  setLoadingDetail(false);
-                  setMobileMenuOpen(false);
-                }}
-                className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] transition ${
-                  active
-                    ? 'bg-[var(--bg-hover)] font-medium text-[var(--text-primary)]'
-                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                className={`group flex items-center gap-1 rounded-lg transition ${
+                  active ? 'bg-[var(--bg-hover)]' : 'hover:bg-[var(--bg-hover)]'
                 }`}
               >
-                <span className="flex min-w-0 items-center gap-2">
-                  <span
-                    className={`h-2.5 w-2.5 shrink-0 rounded-full ${
-                      st === 'syncing' || st === 'connecting'
-                        ? 'animate-pulse ring-2 ring-blue-500/35'
-                        : st === 'error'
-                          ? 'ring-2 ring-rose-500/50'
-                          : ''
-                    }`}
-                    style={{ backgroundColor: accTone.dot }}
-                    aria-hidden="true"
-                  />
-                  <span className="truncate">{accLabel}</span>
-                </span>
-                <span className="truncate text-[11px] text-[var(--text-muted)]">
-                  {acc.email.address.split('@')[0]}
-                </span>
-              </button>
+                <button
+                  type="button"
+                  title={`${accLabel} (${acc.email.address}) · ${accountStateLabel(st)}`}
+                  onClick={() => {
+                    setActiveAccount(acc.id);
+                    if (view === 'outbox') setView('all');
+                    detailReqSeqRef.current++;
+                    setSelectedSummary(null);
+                    setSelectedDetail(null);
+                    setLoadingDetail(false);
+                    setMobileMenuOpen(false);
+                  }}
+                  className={`flex min-w-0 flex-1 items-center justify-between gap-2 rounded-lg py-1.5 pl-2.5 pr-1 text-left text-[13px] transition ${
+                    active
+                      ? 'font-medium text-[var(--text-primary)]'
+                      : 'text-[var(--text-secondary)] group-hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <span
+                      className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                        st === 'syncing' || st === 'connecting'
+                          ? 'animate-pulse ring-2 ring-blue-500/35'
+                          : st === 'error'
+                            ? 'ring-2 ring-rose-500/50'
+                            : ''
+                      }`}
+                      style={{ backgroundColor: accTone.dot }}
+                      aria-hidden="true"
+                    />
+                    <span className="truncate">{accLabel}</span>
+                  </span>
+                  <span className="truncate text-[11px] text-[var(--text-muted)] group-hover:hidden">
+                    {acc.email.address.split('@')[0]}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openAccountConfig(acc.id)}
+                  title="配置此邮箱 / 更新授权码"
+                  aria-label={`配置 ${accLabel}`}
+                  className="mr-1 inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--text-muted)] opacity-0 transition hover:bg-[var(--bg-canvas)]/70 hover:text-[var(--text-primary)] focus-visible:opacity-100 group-hover:opacity-100"
+                >
+                  <Settings className="h-3.5 w-3.5" />
+                </button>
+              </div>
             );
           })}
 
@@ -2113,12 +2134,14 @@ export default function App() {
           accountColors={prefs.accountColors}
           accountLabels={prefs.accountLabels}
           initialPreset={accountPreset}
+          initialAccountId={configAccountId}
           onChangeAccountColor={handleChangeAccountColor}
           onChangeAccountLabel={handleChangeAccountLabel}
           onUpsert={handleUpsertAccount}
           onDelete={handleDeleteAccount}
           onClose={() => {
             setShowAccountsModal(false);
+            setConfigAccountId(null);
             setAccountPreset('gmail');
           }}
         />
@@ -2131,6 +2154,8 @@ export default function App() {
           accounts={accounts}
           onChangeTheme={setTheme}
           onChangePrefs={setPrefs}
+          onConfigureAccount={(id) => openAccountConfig(id)}
+          onAddAccount={() => openAccountConfig(null)}
           onClose={() => setShowSettingsModal(false)}
         />
       )}

@@ -317,3 +317,77 @@ export function getAccountLabel(
   if (serverName) return serverName;
   return id;
 }
+
+const ACCOUNT_SERVERS_STORAGE_KEY = 'pigeon.accountServers.v1';
+
+/**
+ * 浏览器本地缓存的非敏感服务器配置（不包含任何密码 / 授权码 / Token），
+ * 仅用于在重新打开「邮箱配置」更新授权码时保留自定义主机、端口与加密参数。
+ */
+export interface AccountServerDraft {
+  presetKey?: string;
+  protocol: 'imap_smtp' | 'jmap';
+  imapHost: string;
+  imapPort: number;
+  imapTls: boolean;
+  smtpHost: string;
+  smtpPort: number;
+  smtpSecurity: 'implicit_tls' | 'start_tls' | 'plaintext';
+  jmapUrl: string;
+  syncOnStart: boolean;
+}
+
+export function loadAccountServers(): Record<string, AccountServerDraft> {
+  try {
+    const raw = localStorage.getItem(ACCOUNT_SERVERS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const out: Record<string, AccountServerDraft> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!v || typeof v !== 'object') continue;
+      const item = v as Partial<AccountServerDraft>;
+      if (item.protocol !== 'imap_smtp' && item.protocol !== 'jmap') continue;
+      const sec =
+        item.smtpSecurity === 'start_tls' || item.smtpSecurity === 'plaintext'
+          ? item.smtpSecurity
+          : 'implicit_tls';
+      out[k] = {
+        presetKey: typeof item.presetKey === 'string' ? item.presetKey : undefined,
+        protocol: item.protocol,
+        imapHost: typeof item.imapHost === 'string' ? item.imapHost : '',
+        imapPort: Number.isFinite(item.imapPort) ? Number(item.imapPort) : 993,
+        imapTls: typeof item.imapTls === 'boolean' ? item.imapTls : true,
+        smtpHost: typeof item.smtpHost === 'string' ? item.smtpHost : '',
+        smtpPort: Number.isFinite(item.smtpPort) ? Number(item.smtpPort) : 465,
+        smtpSecurity: sec,
+        jmapUrl: typeof item.jmapUrl === 'string' ? item.jmapUrl : '',
+        syncOnStart: typeof item.syncOnStart === 'boolean' ? item.syncOnStart : true,
+      };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function saveAccountServer(accountId: string, draft: AccountServerDraft): void {
+  try {
+    const current = loadAccountServers();
+    current[accountId] = draft;
+    localStorage.setItem(ACCOUNT_SERVERS_STORAGE_KEY, JSON.stringify(current));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function removeAccountServer(accountId: string): void {
+  try {
+    const current = loadAccountServers();
+    if (!(accountId in current)) return;
+    delete current[accountId];
+    localStorage.setItem(ACCOUNT_SERVERS_STORAGE_KEY, JSON.stringify(current));
+  } catch {
+    // ignore storage errors
+  }
+}
