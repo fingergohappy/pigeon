@@ -43,6 +43,7 @@ import {
 
 interface Props {
   accountId: string;
+  accountLabel?: string;
   accountColors?: Record<string, AccountColorKey>;
   detail: MessageDetail | null;
   pendingSummary?: MessageSummary | null;
@@ -126,6 +127,7 @@ function QuoteBlock({ lines }: { lines: string[] }) {
 
 export function MessagePane({
   accountId,
+  accountLabel,
   accountColors,
   detail,
   pendingSummary = null,
@@ -220,14 +222,14 @@ export function MessagePane({
                     {pSender?.address && <span className="truncate">{pSender.address}</span>}
                     {accountId && (
                       <span
-                        className="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium"
+                        className="inline-flex max-w-[160px] shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium"
                         style={{ backgroundColor: pAccTone.bg, color: pAccTone.fg }}
                       >
                         <span
-                          className="h-1.5 w-1.5 rounded-full"
+                          className="h-1.5 w-1.5 shrink-0 rounded-full"
                           style={{ backgroundColor: pAccTone.dot }}
                         />
-                        {accountId}
+                        <span className="truncate">{accountLabel || accountId}</span>
                       </span>
                     )}
                   </div>
@@ -585,7 +587,7 @@ export function MessagePane({
                 {currentFolderName}
               </span>
               <span
-                className="hidden items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-medium sm:inline-flex"
+                className="hidden max-w-[160px] items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium sm:inline-flex"
                 style={{
                   backgroundColor: accTone.bg,
                   color: accTone.fg,
@@ -593,11 +595,11 @@ export function MessagePane({
                 }}
               >
                 <span
-                  className="h-1.5 w-1.5 rounded-full"
+                  className="h-1.5 w-1.5 shrink-0 rounded-full"
                   style={{ backgroundColor: accTone.dot }}
                   aria-hidden="true"
                 />
-                {accountId}
+                <span className="truncate">{accountLabel || accountId}</span>
               </span>
             </div>
           </div>

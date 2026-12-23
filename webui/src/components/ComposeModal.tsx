@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { FileEdit, Send, Trash2, X } from 'lucide-react';
 import type { AccountSummary, MessageDetail } from '../types';
+import { getAccountLabel } from '../ui';
 import { ModalDialog } from './ModalDialog';
 
 export interface SaveDraftOptions {
@@ -11,6 +12,7 @@ export interface SaveDraftOptions {
 
 interface Props {
   accounts: AccountSummary[];
+  accountLabels?: Record<string, string>;
   defaultAccountId: string;
   replyTo?: MessageDetail | null;
   forwardOf?: MessageDetail | null;
@@ -70,6 +72,7 @@ function formatHHMM(date: Date): string {
 
 export function ComposeModal({
   accounts,
+  accountLabels,
   defaultAccountId,
   replyTo,
   forwardOf,
@@ -492,7 +495,7 @@ export function ComposeModal({
               >
                 {accounts.map((acc) => (
                   <option key={acc.id} value={acc.id}>
-                    {acc.display_name} &lt;{acc.email.address}&gt;
+                    {getAccountLabel(acc, accountLabels)} &lt;{acc.email.address}&gt;
                   </option>
                 ))}
               </select>

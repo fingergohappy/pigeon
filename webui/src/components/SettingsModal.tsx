@@ -52,6 +52,24 @@ export function SettingsModal({
     });
   };
 
+  const setAccountLabelDraft = (accountId: string, value: string) => {
+    onChangePrefs({
+      ...prefs,
+      accountLabels: { ...prefs.accountLabels, [accountId]: value },
+    });
+  };
+
+  const commitAccountLabel = (accountId: string, value: string) => {
+    const trimmed = value.trim();
+    const nextLabels = { ...prefs.accountLabels };
+    if (trimmed) {
+      nextLabels[accountId] = trimmed;
+    } else {
+      delete nextLabels[accountId];
+    }
+    onChangePrefs({ ...prefs, accountLabels: nextLabels });
+  };
+
   const removeSender = (addr: string) => {
     onChangePrefs({
       ...prefs,
@@ -65,8 +83,8 @@ export function SettingsModal({
 
   return (
     <ModalDialog open onClose={onClose} labelledBy={titleId} maxWidthClass="max-w-lg">
-      <div className="flex flex-col">
-        <div className="flex items-center justify-between border-b border-[var(--border)] px-6 py-4">
+      <div className="flex max-h-[88vh] flex-col">
+        <div className="flex shrink-0 items-center justify-between border-b border-[var(--border)] px-6 py-4">
           <div className="flex items-center gap-3">
             <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent-text)]">
               <SlidersHorizontal className="h-4 w-4" />
@@ -88,7 +106,7 @@ export function SettingsModal({
           </button>
         </div>
 
-        <div className="space-y-6 px-6 py-5">
+        <div className="min-h-0 flex-1 space-y-6 overflow-y-auto px-6 py-5">
           {/* 外观主题 */}
           <section className="space-y-2.5">
             <h3 className="text-xs font-semibold text-[var(--text-primary)]">外观主题</h3>
@@ -154,47 +172,73 @@ export function SettingsModal({
             </div>
 
             {accounts.length > 0 && (
-              <div className="space-y-2">
+              <div className="space-y-2.5">
                 {accounts.map((acc) => {
                   const accTone = getAccountTone(acc.id, prefs.accountColors);
+                  const fallbackName = acc.display_name || acc.id;
+                  const inputValue =
+                    acc.id in prefs.accountLabels ? prefs.accountLabels[acc.id] : fallbackName;
+                  const labelForAria = inputValue.trim() || fallbackName;
                   return (
                     <div
                       key={acc.id}
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-canvas)] px-3.5 py-2.5"
+                      className="rounded-xl border border-[var(--border)] bg-[var(--bg-canvas)] px-3.5 py-3"
                     >
-                      <div className="flex min-w-0 items-center gap-2">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="flex min-w-0 flex-1 items-center gap-2">
+                          <span
+                            className="h-2.5 w-2.5 shrink-0 rounded-full"
+                            style={{ backgroundColor: accTone.dot }}
+                            aria-hidden="true"
+                          />
+                          <input
+                            type="text"
+                            value={inputValue}
+                            placeholder={fallbackName}
+                            aria-label={`修改 ${acc.email.address} 的显示名称`}
+                            onChange={(e) => setAccountLabelDraft(acc.id, e.target.value)}
+                            onBlur={(e) => commitAccountLabel(acc.id, e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') e.currentTarget.blur();
+                            }}
+                            className="min-w-0 flex-1 rounded-md border border-transparent bg-[var(--bg-subtle)]/70 px-2 py-1 text-xs font-medium text-[var(--text-primary)] outline-none transition placeholder:text-[var(--text-muted)] hover:border-[var(--border-strong)] focus:border-[var(--accent)] focus:bg-[var(--bg-canvas)] focus:ring-2 focus:ring-[var(--accent)]/15"
+                          />
+                        </div>
                         <span
-                          className="h-2.5 w-2.5 shrink-0 rounded-full"
-                          style={{ backgroundColor: accTone.dot }}
-                          aria-hidden="true"
-                        />
-                        <span className="truncate text-xs font-medium text-[var(--text-primary)]">
-                          {acc.display_name || acc.id}
-                        </span>
-                        <span className="hidden truncate text-[11px] text-[var(--text-muted)] sm:inline">
+                          title={acc.email.address}
+                          className="max-w-[44%] shrink-0 truncate text-[11px] text-[var(--text-muted)]"
+                        >
                           {acc.email.address}
                         </span>
                       </div>
-                      <div className="flex shrink-0 items-center gap-1.5" role="group" aria-label={`${acc.display_name || acc.id} 卡片颜色`}>
-                        {ACCOUNT_COLOR_OPTIONS.map((opt) => {
-                          const selected = accTone.key === opt.key;
-                          return (
-                            <button
-                              key={opt.key}
-                              type="button"
-                              title={opt.label}
-                              aria-label={`设置 ${acc.display_name || acc.id} 颜色为${opt.label}`}
-                              aria-pressed={selected}
-                              onClick={() => setAccountColor(acc.id, opt.key)}
-                              className={`h-4 w-4 cursor-pointer rounded-full transition ${
-                                selected
-                                  ? 'scale-110 ring-2 ring-[var(--text-primary)]/70 ring-offset-2 ring-offset-[var(--bg-canvas)]'
-                                  : 'opacity-80 hover:scale-110 hover:opacity-100'
-                              }`}
-                              style={{ backgroundColor: opt.dot }}
-                            />
-                          );
-                        })}
+
+                      <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-[var(--border)]/60 pt-2.5">
+                        <span className="text-[11px] text-[var(--text-muted)]">卡片颜色</span>
+                        <div
+                          className="flex shrink-0 items-center gap-2"
+                          role="group"
+                          aria-label={`${labelForAria} 卡片颜色`}
+                        >
+                          {ACCOUNT_COLOR_OPTIONS.map((opt) => {
+                            const selected = accTone.key === opt.key;
+                            return (
+                              <button
+                                key={opt.key}
+                                type="button"
+                                title={opt.label}
+                                aria-label={`设置 ${labelForAria} 颜色为${opt.label}`}
+                                aria-pressed={selected}
+                                onClick={() => setAccountColor(acc.id, opt.key)}
+                                className={`h-4 w-4 cursor-pointer rounded-full transition ${
+                                  selected
+                                    ? 'scale-110 ring-2 ring-[var(--text-primary)]/75 ring-offset-2 ring-offset-[var(--bg-canvas)]'
+                                    : 'opacity-80 hover:scale-110 hover:opacity-100'
+                                }`}
+                                style={{ backgroundColor: opt.dot }}
+                              />
+                            );
+                          })}
+                        </div>
                       </div>
                     </div>
                   );
@@ -284,7 +328,7 @@ export function SettingsModal({
           </section>
         </div>
 
-        <div className="flex justify-end border-t border-[var(--border)] bg-[var(--bg-rail)] px-6 py-3">
+        <div className="flex shrink-0 justify-end border-t border-[var(--border)] bg-[var(--bg-rail)] px-6 py-3">
           <button
             type="button"
             onClick={onClose}

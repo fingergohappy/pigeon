@@ -65,6 +65,7 @@ import {
 } from './types';
 import {
   applyTheme,
+  getAccountLabel,
   getAccountTone,
   getAvatarTone,
   getInitials,
@@ -886,6 +887,19 @@ export default function App() {
     }));
   };
 
+  const handleChangeAccountLabel = (accountId: string, label: string) => {
+    const trimmed = label.trim();
+    setPrefs((prev) => {
+      const nextLabels = { ...prev.accountLabels };
+      if (trimmed) {
+        nextLabels[accountId] = trimmed;
+      } else {
+        delete nextLabels[accountId];
+      }
+      return { ...prev, accountLabels: nextLabels };
+    });
+  };
+
   const handleSaveProfiles = (next: ServerProfile[], nextActiveId: string) => {
     setProfiles(next);
     setActiveProfileId(nextActiveId);
@@ -1044,6 +1058,12 @@ export default function App() {
   const accountEmailMap = useMemo(() => {
     const map = new Map<string, string>();
     for (const a of accounts) map.set(a.id, a.email.address.toLowerCase());
+    return map;
+  }, [accounts]);
+
+  const accountMap = useMemo(() => {
+    const map = new Map<string, AccountSummary>();
+    for (const a of accounts) map.set(a.id, a);
     return map;
   }, [accounts]);
 
@@ -1217,11 +1237,12 @@ export default function App() {
             const active = activeAccount === acc.id;
             const st = accountState(acc.id);
             const accTone = getAccountTone(acc.id, prefs.accountColors);
+            const accLabel = getAccountLabel(acc, prefs.accountLabels);
             return (
               <button
                 key={acc.id}
                 type="button"
-                title={`${acc.display_name} (${acc.email.address}) · ${accountStateLabel(st)}`}
+                title={`${accLabel} (${acc.email.address}) · ${accountStateLabel(st)}`}
                 onClick={() => {
                   setActiveAccount(acc.id);
                   if (view === 'outbox') setView('all');
@@ -1249,7 +1270,7 @@ export default function App() {
                     style={{ backgroundColor: accTone.dot }}
                     aria-hidden="true"
                   />
-                  <span className="truncate">{acc.id}</span>
+                  <span className="truncate">{accLabel}</span>
                 </span>
                 <span className="truncate text-[11px] text-[var(--text-muted)]">
                   {acc.email.address.split('@')[0]}
@@ -1281,6 +1302,7 @@ export default function App() {
               if (labels.length === 0 && utilities.length === 0) return null;
               const expanded = isTreeExpanded(acc.id);
               const accTone = getAccountTone(acc.id, prefs.accountColors);
+              const accLabel = getAccountLabel(acc, prefs.accountLabels);
 
               return (
                 <div key={acc.id} className="space-y-0.5">
@@ -1300,7 +1322,7 @@ export default function App() {
                       style={{ backgroundColor: accTone.dot }}
                       aria-hidden="true"
                     />
-                    <span className="truncate">{acc.id}</span>
+                    <span className="truncate">{accLabel}</span>
                   </button>
 
                   {expanded && (
@@ -1838,13 +1860,19 @@ export default function App() {
                                   />
                                 )}
                                 {isUnified && (
-                                  <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-[var(--text-muted)]">
+                                  <span className="inline-flex min-w-0 shrink-0 items-center gap-1 text-[11px] text-[var(--text-muted)]">
                                     <span
-                                      className="h-1.5 w-1.5 rounded-full"
+                                      className="h-1.5 w-1.5 shrink-0 rounded-full"
                                       style={{ backgroundColor: accTone.dot }}
                                       aria-hidden="true"
                                     />
-                                    {m.accountId}
+                                    <span className="max-w-[110px] truncate">
+                                      {getAccountLabel(
+                                        accountMap.get(m.accountId),
+                                        prefs.accountLabels,
+                                        m.accountId,
+                                      )}
+                                    </span>
                                   </span>
                                 )}
                               </span>
@@ -1980,6 +2008,11 @@ export default function App() {
           ) : (
             <MessagePane
               accountId={selectedAccountId}
+              accountLabel={getAccountLabel(
+                accountMap.get(selectedAccountId),
+                prefs.accountLabels,
+                selectedAccountId,
+              )}
               accountColors={prefs.accountColors}
               detail={selectedDetail}
               pendingSummary={selectedSummary}
@@ -2060,8 +2093,10 @@ export default function App() {
           accounts={accounts}
           statuses={status?.accounts ?? []}
           accountColors={prefs.accountColors}
+          accountLabels={prefs.accountLabels}
           initialPreset={accountPreset}
           onChangeAccountColor={handleChangeAccountColor}
+          onChangeAccountLabel={handleChangeAccountLabel}
           onUpsert={handleUpsertAccount}
           onDelete={handleDeleteAccount}
           onClose={() => {
@@ -2085,6 +2120,7 @@ export default function App() {
       {composeOpen && (
         <ComposeModal
           accounts={accounts}
+          accountLabels={prefs.accountLabels}
           defaultAccountId={composeAccountId || accounts[0]?.id || ''}
           replyTo={replyTarget}
           forwardOf={forwardTarget}

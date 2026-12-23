@@ -17,6 +17,7 @@ export interface UserPreferences {
   autoLoadImages: boolean;
   trustedSenders: string[];
   accountColors: Record<string, AccountColorKey>;
+  accountLabels: Record<string, string>;
   tintCardsByAccount: boolean;
 }
 
@@ -39,6 +40,7 @@ export function loadPrefs(): UserPreferences {
         autoLoadImages: false,
         trustedSenders: [],
         accountColors: {},
+        accountLabels: {},
         tintCardsByAccount: true,
       };
     }
@@ -61,10 +63,20 @@ export function loadPrefs(): UserPreferences {
         }
       }
     }
+    const accountLabels: Record<string, string> = {};
+    if (parsed.accountLabels && typeof parsed.accountLabels === 'object') {
+      for (const [k, v] of Object.entries(parsed.accountLabels)) {
+        if (typeof v === 'string') {
+          const trimmed = v.trim();
+          if (trimmed) accountLabels[k] = trimmed;
+        }
+      }
+    }
     return {
       autoLoadImages: Boolean(parsed.autoLoadImages),
       trustedSenders: normalized,
       accountColors,
+      accountLabels,
       tintCardsByAccount:
         typeof parsed.tintCardsByAccount === 'boolean' ? parsed.tintCardsByAccount : true,
     };
@@ -73,6 +85,7 @@ export function loadPrefs(): UserPreferences {
       autoLoadImages: false,
       trustedSenders: [],
       accountColors: {},
+      accountLabels: {},
       tintCardsByAccount: true,
     };
   }
@@ -287,4 +300,20 @@ export function getAccountTone(
     hash = (hash * 31 + accountId.charCodeAt(i)) | 0;
   }
   return DEFAULT_CHROMATIC_TONES[Math.abs(hash) % DEFAULT_CHROMATIC_TONES.length];
+}
+
+/**
+ * 获取邮箱在界面上的显示名称：优先使用浏览器端自定义名称，其次是服务端 display_name，最后回退到账号 ID。
+ */
+export function getAccountLabel(
+  account: { id: string; display_name?: string } | undefined,
+  accountLabels?: Record<string, string>,
+  fallbackId = '',
+): string {
+  const id = account?.id ?? fallbackId;
+  const custom = id ? accountLabels?.[id]?.trim() : '';
+  if (custom) return custom;
+  const serverName = account?.display_name?.trim();
+  if (serverName) return serverName;
+  return id;
 }

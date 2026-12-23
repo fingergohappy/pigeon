@@ -6,12 +6,14 @@ import {
   Eye,
   EyeOff,
   MailPlus,
+  Pencil,
   Trash2,
   X,
 } from 'lucide-react';
 import type { AccountRuntimeStatus, AccountSummary, ProtocolKind } from '../types';
 import {
   ACCOUNT_COLOR_OPTIONS,
+  getAccountLabel,
   getAccountTone,
   getAvatarTone,
   getInitials,
@@ -23,8 +25,10 @@ interface Props {
   accounts: AccountSummary[];
   statuses: AccountRuntimeStatus[];
   accountColors: Record<string, AccountColorKey>;
+  accountLabels: Record<string, string>;
   initialPreset?: string;
   onChangeAccountColor: (accountId: string, color: AccountColorKey) => void;
+  onChangeAccountLabel: (accountId: string, label: string) => void;
   onUpsert: (params: Record<string, unknown>) => Promise<void>;
   onDelete: (accountId: string) => Promise<void>;
   onClose: () => void;
@@ -194,8 +198,10 @@ export function AccountsModal({
   accounts,
   statuses,
   accountColors,
+  accountLabels,
   initialPreset = 'gmail',
   onChangeAccountColor,
+  onChangeAccountLabel,
   onUpsert,
   onDelete,
   onClose,
@@ -242,6 +248,8 @@ export function AccountsModal({
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [editingAccId, setEditingAccId] = useState<string | null>(null);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
 
@@ -284,7 +292,7 @@ export function AccountsModal({
     setEditingAccId(acc.id);
     setPresetTouched(true);
     setId(acc.id);
-    setDisplayName(acc.display_name);
+    setDisplayName(getAccountLabel(acc, accountLabels));
     setEmailAddr(acc.email.address);
     setEmailName(acc.email.name ?? '');
     setProtocol(acc.protocol);
@@ -368,6 +376,9 @@ export function AccountsModal({
       if (selectedColor) {
         onChangeAccountColor(cleanId, selectedColor);
       }
+      if (displayName.trim()) {
+        onChangeAccountLabel(cleanId, displayName.trim());
+      }
       setSuccess(`${cleanDisplayName} 已保存并连接`);
       setEditingAccId(null);
       setPresetTouched(false);
@@ -449,8 +460,10 @@ export function AccountsModal({
                 const info = statusLabel(st?.state ?? 'disconnected');
                 const tone = getAvatarTone(acc.email.address);
                 const accTone = getAccountTone(acc.id, accountColors);
+                const accLabel = getAccountLabel(acc, accountLabels);
                 const isConfirming = confirmDeleteId === acc.id;
                 const isSelected = editingAccId === acc.id;
+                const isRenaming = renamingId === acc.id;
 
                 return (
                   <div
@@ -461,7 +474,7 @@ export function AccountsModal({
                         : 'border-[var(--border)] hover:border-[var(--border-strong)]'
                     }`}
                   >
-                    <div className="flex items-start gap-2.5">
+                    <div className="flex items-start gap-2">
                       <button
                         type="button"
                         onClick={() => selectAccountForEdit(acc)}
@@ -472,19 +485,51 @@ export function AccountsModal({
                           style={{ backgroundColor: tone.bg, color: tone.fg }}
                           aria-hidden="true"
                         >
-                          {getInitials(acc.display_name || acc.id)}
+                          {getInitials(accLabel)}
                         </div>
                         <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5">
-                            <span
-                              className="h-2 w-2 shrink-0 rounded-full"
-                              style={{ backgroundColor: accTone.dot }}
-                              aria-hidden="true"
+                          {isRenaming ? (
+                            <input
+                              type="text"
+                              autoFocus
+                              value={renameDraft}
+                              placeholder={acc.display_name || acc.id}
+                              aria-label={`编辑 ${acc.email.address} 显示名称`}
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={(e) => setRenameDraft(e.target.value)}
+                              onBlur={() => {
+                                onChangeAccountLabel(acc.id, renameDraft);
+                                if (editingAccId === acc.id) {
+                                  setDisplayName(
+                                    renameDraft.trim() || acc.display_name || acc.id,
+                                  );
+                                }
+                                setRenamingId(null);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  e.currentTarget.blur();
+                                } else if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  setRenamingId(null);
+                                }
+                              }}
+                              className="w-full rounded-md border border-[var(--accent)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[13px] font-medium text-[var(--text-primary)] outline-none ring-2 ring-[var(--accent)]/15"
                             />
-                            <span className="truncate text-[13px] font-medium text-[var(--text-primary)]">
-                              {acc.display_name || acc.id}
-                            </span>
-                          </div>
+                          ) : (
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className="h-2 w-2 shrink-0 rounded-full"
+                                style={{ backgroundColor: accTone.dot }}
+                                aria-hidden="true"
+                              />
+                              <span className="truncate text-[13px] font-medium text-[var(--text-primary)]">
+                                {accLabel}
+                              </span>
+                            </div>
+                          )}
                           <div className="mt-0.5 truncate text-[11px] text-[var(--text-secondary)]">
                             {acc.email.address}
                           </div>
@@ -503,17 +548,32 @@ export function AccountsModal({
                         </div>
                       </button>
                       {!isConfirming && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setConfirmDeleteId(acc.id);
-                          }}
-                          aria-label={`移除邮箱 ${acc.display_name || acc.id}`}
-                          className="shrink-0 rounded-lg p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
+                        <div className="flex shrink-0 items-center gap-0.5">
+                          <button
+                            type="button"
+                            title="重命名"
+                            aria-label={`重命名 ${accLabel}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setRenamingId(acc.id);
+                              setRenameDraft(accLabel);
+                            }}
+                            className="shrink-0 rounded-lg p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setConfirmDeleteId(acc.id);
+                            }}
+                            aria-label={`移除邮箱 ${accLabel}`}
+                            className="shrink-0 rounded-lg p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
                       )}
                     </div>
 
@@ -545,7 +605,7 @@ export function AccountsModal({
                       <div
                         className="flex items-center gap-1.5"
                         role="group"
-                        aria-label={`${acc.display_name || acc.id} 卡片颜色`}
+                        aria-label={`${accLabel} 卡片颜色`}
                       >
                         {ACCOUNT_COLOR_OPTIONS.map((opt) => {
                           const activeColor = accTone.key === opt.key;
@@ -554,7 +614,7 @@ export function AccountsModal({
                               key={opt.key}
                               type="button"
                               title={opt.label}
-                              aria-label={`设置 ${acc.display_name || acc.id} 颜色为${opt.label}`}
+                              aria-label={`设置 ${accLabel} 颜色为${opt.label}`}
                               aria-pressed={activeColor}
                               onClick={(e) => {
                                 e.stopPropagation();
@@ -563,7 +623,7 @@ export function AccountsModal({
                                   setSelectedColor(opt.key);
                                 }
                               }}
-                              className={`h-4 w-4 cursor-pointer rounded-full transition ${
+                              className={`h-3.5 w-3.5 cursor-pointer rounded-full transition ${
                                 activeColor
                                   ? 'scale-110 ring-2 ring-[var(--text-primary)]/70 ring-offset-1 ring-offset-[var(--bg-canvas)]'
                                   : 'opacity-75 hover:scale-110 hover:opacity-100'
@@ -637,6 +697,22 @@ export function AccountsModal({
                 value={emailAddr}
                 onChange={(e) => handleEmailChange(e.target.value)}
                 placeholder="alice@gmail.com"
+                className={INPUT_CLS}
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor={nameInputId}
+                className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]"
+              >
+                显示名称（可选）
+              </label>
+              <input
+                id={nameInputId}
+                value={displayName}
+                onChange={(e) => setDisplayName(e.target.value)}
+                placeholder="例如：工作邮箱、个人 Gmail"
                 className={INPUT_CLS}
               />
             </div>
@@ -738,7 +814,7 @@ export function AccountsModal({
                   ) : (
                     <ChevronRight className="h-3.5 w-3.5" />
                   )}
-                  高级设置（服务器与显示名）
+                  高级设置（服务器与发件人昵称）
                 </span>
                 {!showAdvanced && (
                   <span className="truncate font-mono text-[10px] text-[var(--text-muted)]">
@@ -750,21 +826,6 @@ export function AccountsModal({
               {showAdvanced && (
                 <div className="space-y-3 border-t border-[var(--border)] px-3.5 pb-3.5 pt-3">
                   <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <label
-                        htmlFor={nameInputId}
-                        className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
-                      >
-                        显示名称
-                      </label>
-                      <input
-                        id={nameInputId}
-                        value={displayName}
-                        onChange={(e) => setDisplayName(e.target.value)}
-                        placeholder="留空自动取邮箱前缀"
-                        className={INPUT_CLS}
-                      />
-                    </div>
                     <div>
                       <label
                         htmlFor={nickInputId}
@@ -780,23 +841,22 @@ export function AccountsModal({
                         className={INPUT_CLS}
                       />
                     </div>
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor={idInputId}
-                      className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
-                    >
-                      内部标识（可选）
-                    </label>
-                    <input
-                      id={idInputId}
-                      disabled={isEditing}
-                      value={id}
-                      onChange={(e) => setId(e.target.value)}
-                      placeholder="留空自动生成"
-                      className={`${INPUT_CLS} font-mono disabled:opacity-60`}
-                    />
+                    <div>
+                      <label
+                        htmlFor={idInputId}
+                        className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
+                      >
+                        内部标识（可选）
+                      </label>
+                      <input
+                        id={idInputId}
+                        disabled={isEditing}
+                        value={id}
+                        onChange={(e) => setId(e.target.value)}
+                        placeholder="留空自动生成"
+                        className={`${INPUT_CLS} font-mono disabled:opacity-60`}
+                      />
+                    </div>
                   </div>
 
                   {protocol === 'imap_smtp' ? (
