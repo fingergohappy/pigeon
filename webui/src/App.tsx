@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from 'react';
 import {
   AlertTriangle,
   ChevronDown,
@@ -65,6 +72,7 @@ import {
   loadTheme,
   savePrefs,
   saveTheme,
+  type AccountColorKey,
   type ThemeMode,
   type UserPreferences,
 } from './ui';
@@ -871,6 +879,13 @@ export default function App() {
     showToast(`已信任 ${addr}，以后自动加载图片`);
   };
 
+  const handleChangeAccountColor = (accountId: string, color: AccountColorKey) => {
+    setPrefs((prev) => ({
+      ...prev,
+      accountColors: { ...prev.accountColors, [accountId]: color },
+    }));
+  };
+
   const handleSaveProfiles = (next: ServerProfile[], nextActiveId: string) => {
     setProfiles(next);
     setActiveProfileId(nextActiveId);
@@ -1201,7 +1216,7 @@ export default function App() {
           {accounts.map((acc) => {
             const active = activeAccount === acc.id;
             const st = accountState(acc.id);
-            const accTone = getAccountTone(acc.id);
+            const accTone = getAccountTone(acc.id, prefs.accountColors);
             return (
               <button
                 key={acc.id}
@@ -1265,7 +1280,7 @@ export default function App() {
               const { labels, utilities } = partitionAccountFolders(accFolders);
               if (labels.length === 0 && utilities.length === 0) return null;
               const expanded = isTreeExpanded(acc.id);
-              const accTone = getAccountTone(acc.id);
+              const accTone = getAccountTone(acc.id, prefs.accountColors);
 
               return (
                 <div key={acc.id} className="space-y-0.5">
@@ -1711,15 +1726,36 @@ export default function App() {
                           ? m.from[0].address
                           : '';
 
+                    const accTone = getAccountTone(m.accountId, prefs.accountColors);
+                    const cardStyle: CSSProperties = prefs.tintCardsByAccount
+                      ? active
+                        ? ({
+                            '--item-bg': accTone.cardActiveBg,
+                            '--item-border': accTone.cardActiveBorder,
+                            '--item-border-hover': accTone.cardActiveBorder,
+                          } as CSSProperties)
+                        : ({
+                            '--item-bg': accTone.cardBg,
+                            '--item-border': accTone.cardBorder,
+                            '--item-border-hover': accTone.cardBorderHover,
+                          } as CSSProperties)
+                      : active
+                        ? ({
+                            '--item-bg': 'var(--bg-active)',
+                            '--item-border': 'color-mix(in oklab, var(--accent) 35%, transparent)',
+                            '--item-border-hover':
+                              'color-mix(in oklab, var(--accent) 35%, transparent)',
+                          } as CSSProperties)
+                        : {};
+
                     return (
                       <button
                         key={`${m.accountId}-${m.folder}-${m.uid}`}
                         type="button"
                         onClick={() => void openMessage(m)}
-                        className={`flex w-full items-start gap-3 rounded-[14px] border p-3.5 text-left transition duration-150 ${
-                          active
-                            ? 'border-[var(--accent)]/35 bg-[var(--bg-active)]'
-                            : 'border-[var(--card-border)] bg-[var(--card-bg)] shadow-[var(--shadow-card)] hover:border-[var(--card-border-hover)]'
+                        style={cardStyle}
+                        className={`msg-card flex w-full items-start gap-3 rounded-[14px] border p-3.5 text-left transition duration-150 ${
+                          active ? '' : 'shadow-[var(--shadow-card)]'
                         }`}
                       >
                         <div
@@ -1747,7 +1783,12 @@ export default function App() {
                                 !seen && (
                                   <span
                                     aria-label="未读"
-                                    className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)]"
+                                    className="h-1.5 w-1.5 shrink-0 rounded-full"
+                                    style={{
+                                      backgroundColor: prefs.tintCardsByAccount
+                                        ? accTone.dot
+                                        : 'var(--accent)',
+                                    }}
                                   />
                                 )
                               )}
@@ -1796,19 +1837,16 @@ export default function App() {
                                     className="h-3 w-3 shrink-0 text-[var(--text-muted)]"
                                   />
                                 )}
-                                {isUnified && (() => {
-                                  const accTone = getAccountTone(m.accountId);
-                                  return (
-                                    <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-[var(--text-muted)]">
-                                      <span
-                                        className="h-1.5 w-1.5 rounded-full"
-                                        style={{ backgroundColor: accTone.dot }}
-                                        aria-hidden="true"
-                                      />
-                                      {m.accountId}
-                                    </span>
-                                  );
-                                })()}
+                                {isUnified && (
+                                  <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-[var(--text-muted)]">
+                                    <span
+                                      className="h-1.5 w-1.5 rounded-full"
+                                      style={{ backgroundColor: accTone.dot }}
+                                      aria-hidden="true"
+                                    />
+                                    {m.accountId}
+                                  </span>
+                                )}
                               </span>
                             </div>
                           )}
@@ -1942,6 +1980,7 @@ export default function App() {
           ) : (
             <MessagePane
               accountId={selectedAccountId}
+              accountColors={prefs.accountColors}
               detail={selectedDetail}
               pendingSummary={selectedSummary}
               loading={loadingDetail}
@@ -2020,7 +2059,9 @@ export default function App() {
         <AccountsModal
           accounts={accounts}
           statuses={status?.accounts ?? []}
+          accountColors={prefs.accountColors}
           initialPreset={accountPreset}
+          onChangeAccountColor={handleChangeAccountColor}
           onUpsert={handleUpsertAccount}
           onDelete={handleDeleteAccount}
           onClose={() => {
@@ -2034,6 +2075,7 @@ export default function App() {
         <SettingsModal
           theme={theme}
           prefs={prefs}
+          accounts={accounts}
           onChangeTheme={setTheme}
           onChangePrefs={setPrefs}
           onClose={() => setShowSettingsModal(false)}

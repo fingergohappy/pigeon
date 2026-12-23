@@ -1,11 +1,19 @@
 import { useId } from 'react';
-import { Monitor, Moon, ShieldCheck, SlidersHorizontal, Sun, X } from 'lucide-react';
-import type { ThemeMode, UserPreferences } from '../ui';
+import { Monitor, Moon, Palette, ShieldCheck, SlidersHorizontal, Sun, X } from 'lucide-react';
+import type { AccountSummary } from '../types';
+import {
+  ACCOUNT_COLOR_OPTIONS,
+  getAccountTone,
+  type AccountColorKey,
+  type ThemeMode,
+  type UserPreferences,
+} from '../ui';
 import { ModalDialog } from './ModalDialog';
 
 interface Props {
   theme: ThemeMode;
   prefs: UserPreferences;
+  accounts?: AccountSummary[];
   onChangeTheme: (mode: ThemeMode) => void;
   onChangePrefs: (next: UserPreferences) => void;
   onClose: () => void;
@@ -20,15 +28,28 @@ const THEME_OPTIONS: Array<{ value: ThemeMode; label: string; icon: typeof Sun }
 export function SettingsModal({
   theme,
   prefs,
+  accounts = [],
   onChangeTheme,
   onChangePrefs,
   onClose,
 }: Props) {
   const titleId = useId();
   const autoLoadLabelId = useId();
+  const tintCardsLabelId = useId();
 
   const toggleAutoLoad = () => {
     onChangePrefs({ ...prefs, autoLoadImages: !prefs.autoLoadImages });
+  };
+
+  const toggleTintCards = () => {
+    onChangePrefs({ ...prefs, tintCardsByAccount: !prefs.tintCardsByAccount });
+  };
+
+  const setAccountColor = (accountId: string, color: AccountColorKey) => {
+    onChangePrefs({
+      ...prefs,
+      accountColors: { ...prefs.accountColors, [accountId]: color },
+    });
   };
 
   const removeSender = (addr: string) => {
@@ -93,6 +114,93 @@ export function SettingsModal({
                 );
               })}
             </div>
+          </section>
+
+          {/* 邮件卡片与邮箱配色 */}
+          <section className="space-y-3.5 border-t border-[var(--border)] pt-5">
+            <div className="flex items-center gap-2">
+              <Palette className="h-4 w-4 text-[var(--text-secondary)]" />
+              <h3 className="text-xs font-semibold text-[var(--text-primary)]">邮件卡片与邮箱配色</h3>
+            </div>
+
+            <div className="flex items-start justify-between gap-4 rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]/55 p-3.5">
+              <div className="min-w-0 space-y-0.5">
+                <span
+                  id={tintCardsLabelId}
+                  className="block text-[13px] font-medium text-[var(--text-primary)]"
+                >
+                  邮件卡片按邮箱区分底色
+                </span>
+                <p className="text-xs leading-relaxed text-[var(--text-muted)]">
+                  为每个邮箱的邮件卡片叠加淡色调底色与边框，多账号浏览时一眼区分
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={prefs.tintCardsByAccount}
+                aria-labelledby={tintCardsLabelId}
+                onClick={toggleTintCards}
+                className={`relative mt-0.5 inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full p-0.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bg-elevated)] ${
+                  prefs.tintCardsByAccount ? 'bg-[var(--accent)]' : 'bg-[var(--border-strong)]'
+                }`}
+              >
+                <span
+                  className={`inline-block h-5 w-5 transform rounded-full bg-white shadow-xs transition-transform ${
+                    prefs.tintCardsByAccount ? 'translate-x-5' : 'translate-x-0'
+                  }`}
+                />
+              </button>
+            </div>
+
+            {accounts.length > 0 && (
+              <div className="space-y-2">
+                {accounts.map((acc) => {
+                  const accTone = getAccountTone(acc.id, prefs.accountColors);
+                  return (
+                    <div
+                      key={acc.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-canvas)] px-3.5 py-2.5"
+                    >
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span
+                          className="h-2.5 w-2.5 shrink-0 rounded-full"
+                          style={{ backgroundColor: accTone.dot }}
+                          aria-hidden="true"
+                        />
+                        <span className="truncate text-xs font-medium text-[var(--text-primary)]">
+                          {acc.display_name || acc.id}
+                        </span>
+                        <span className="hidden truncate text-[11px] text-[var(--text-muted)] sm:inline">
+                          {acc.email.address}
+                        </span>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5" role="group" aria-label={`${acc.display_name || acc.id} 卡片颜色`}>
+                        {ACCOUNT_COLOR_OPTIONS.map((opt) => {
+                          const selected = accTone.key === opt.key;
+                          return (
+                            <button
+                              key={opt.key}
+                              type="button"
+                              title={opt.label}
+                              aria-label={`设置 ${acc.display_name || acc.id} 颜色为${opt.label}`}
+                              aria-pressed={selected}
+                              onClick={() => setAccountColor(acc.id, opt.key)}
+                              className={`h-4 w-4 cursor-pointer rounded-full transition ${
+                                selected
+                                  ? 'scale-110 ring-2 ring-[var(--text-primary)]/70 ring-offset-2 ring-offset-[var(--bg-canvas)]'
+                                  : 'opacity-80 hover:scale-110 hover:opacity-100'
+                              }`}
+                              style={{ backgroundColor: opt.dot }}
+                            />
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </section>
 
           {/* 外链图片与隐私 */}

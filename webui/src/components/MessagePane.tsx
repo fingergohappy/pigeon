@@ -34,10 +34,16 @@ import {
   type MessageDetail,
   type MessageSummary,
 } from '../types';
-import { getAccountTone, getAvatarTone, getInitials } from '../ui';
+import {
+  getAccountTone,
+  getAvatarTone,
+  getInitials,
+  type AccountColorKey,
+} from '../ui';
 
 interface Props {
   accountId: string;
+  accountColors?: Record<string, AccountColorKey>;
   detail: MessageDetail | null;
   pendingSummary?: MessageSummary | null;
   loading: boolean;
@@ -120,6 +126,7 @@ function QuoteBlock({ lines }: { lines: string[] }) {
 
 export function MessagePane({
   accountId,
+  accountColors,
   detail,
   pendingSummary = null,
   loading,
@@ -163,7 +170,7 @@ export function MessagePane({
       const pSender = pendingSummary.from[0];
       const pLabel = formatShortAddress(pSender);
       const pTone = getAvatarTone(pSender?.address || pLabel);
-      const pAccTone = getAccountTone(accountId);
+      const pAccTone = getAccountTone(accountId, accountColors);
       const pInitials = getInitials(pLabel);
 
       return (
@@ -319,7 +326,7 @@ export function MessagePane({
   const senderLabel = formatShortAddress(primarySender);
   const senderAvatarSeed = primarySender?.address || senderLabel;
   const tone = getAvatarTone(senderAvatarSeed);
-  const accTone = getAccountTone(accountId);
+  const accTone = getAccountTone(accountId, accountColors);
   const initials = getInitials(senderLabel);
 
   const handleMove = async (target: string) => {

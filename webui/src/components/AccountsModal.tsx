@@ -10,13 +10,21 @@ import {
   X,
 } from 'lucide-react';
 import type { AccountRuntimeStatus, AccountSummary, ProtocolKind } from '../types';
-import { getAccountTone, getAvatarTone, getInitials } from '../ui';
+import {
+  ACCOUNT_COLOR_OPTIONS,
+  getAccountTone,
+  getAvatarTone,
+  getInitials,
+  type AccountColorKey,
+} from '../ui';
 import { ModalDialog } from './ModalDialog';
 
 interface Props {
   accounts: AccountSummary[];
   statuses: AccountRuntimeStatus[];
+  accountColors: Record<string, AccountColorKey>;
   initialPreset?: string;
+  onChangeAccountColor: (accountId: string, color: AccountColorKey) => void;
   onUpsert: (params: Record<string, unknown>) => Promise<void>;
   onDelete: (accountId: string) => Promise<void>;
   onClose: () => void;
@@ -185,7 +193,9 @@ const INPUT_CLS =
 export function AccountsModal({
   accounts,
   statuses,
+  accountColors,
   initialPreset = 'gmail',
+  onChangeAccountColor,
   onUpsert,
   onDelete,
   onClose,
@@ -226,6 +236,7 @@ export function AccountsModal({
   );
   const [jmapUrl, setJmapUrl] = useState(resolvedInitPreset.jmapUrl);
   const [secret, setSecret] = useState('');
+  const [selectedColor, setSelectedColor] = useState<AccountColorKey | null>(null);
   const [syncOnStart, setSyncOnStart] = useState(true);
   const [busy, setBusy] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -261,6 +272,7 @@ export function AccountsModal({
     setEmailName('');
     setEmailAddr('');
     setSecret('');
+    setSelectedColor(null);
     setShowSecret(false);
     setShowAdvanced(false);
     setError(null);
@@ -277,6 +289,7 @@ export function AccountsModal({
     setEmailName(acc.email.name ?? '');
     setProtocol(acc.protocol);
     setSecret('');
+    setSelectedColor(getAccountTone(acc.id, accountColors).key);
     setShowSecret(false);
     setError(null);
     setSuccess(null);
@@ -352,6 +365,9 @@ export function AccountsModal({
         secret: secret.trim() || null,
         sync_on_start: syncOnStart,
       });
+      if (selectedColor) {
+        onChangeAccountColor(cleanId, selectedColor);
+      }
       setSuccess(`${cleanDisplayName} 已保存并连接`);
       setEditingAccId(null);
       setPresetTouched(false);
@@ -360,6 +376,7 @@ export function AccountsModal({
       setEmailName('');
       setEmailAddr('');
       setSecret('');
+      setSelectedColor(null);
       setShowSecret(false);
     } catch (err) {
       setError((err as Error).message);
@@ -431,7 +448,7 @@ export function AccountsModal({
                 const st = statuses.find((s) => s.account === acc.id);
                 const info = statusLabel(st?.state ?? 'disconnected');
                 const tone = getAvatarTone(acc.email.address);
-                const accTone = getAccountTone(acc.id);
+                const accTone = getAccountTone(acc.id, accountColors);
                 const isConfirming = confirmDeleteId === acc.id;
                 const isSelected = editingAccId === acc.id;
 
@@ -522,6 +539,41 @@ export function AccountsModal({
                         </div>
                       </div>
                     )}
+
+                    <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-[var(--border)]/60 pt-2">
+                      <span className="shrink-0 text-[10px] text-[var(--text-muted)]">卡片颜色</span>
+                      <div
+                        className="flex items-center gap-1.5"
+                        role="group"
+                        aria-label={`${acc.display_name || acc.id} 卡片颜色`}
+                      >
+                        {ACCOUNT_COLOR_OPTIONS.map((opt) => {
+                          const activeColor = accTone.key === opt.key;
+                          return (
+                            <button
+                              key={opt.key}
+                              type="button"
+                              title={opt.label}
+                              aria-label={`设置 ${acc.display_name || acc.id} 颜色为${opt.label}`}
+                              aria-pressed={activeColor}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onChangeAccountColor(acc.id, opt.key);
+                                if (editingAccId === acc.id) {
+                                  setSelectedColor(opt.key);
+                                }
+                              }}
+                              className={`h-4 w-4 cursor-pointer rounded-full transition ${
+                                activeColor
+                                  ? 'scale-110 ring-2 ring-[var(--text-primary)]/70 ring-offset-1 ring-offset-[var(--bg-canvas)]'
+                                  : 'opacity-75 hover:scale-110 hover:opacity-100'
+                              }`}
+                              style={{ backgroundColor: opt.dot }}
+                            />
+                          );
+                        })}
+                      </div>
+                    </div>
                   </div>
                 );
               })}
@@ -634,6 +686,42 @@ export function AccountsModal({
               <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--text-muted)]">
                 {activePreset.secretHint}
               </p>
+            </div>
+
+            <div>
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-[var(--text-secondary)]">
+                  卡片颜色
+                </span>
+                <span className="text-[11px] text-[var(--text-muted)]">
+                  {selectedColor
+                    ? ACCOUNT_COLOR_OPTIONS.find((o) => o.key === selectedColor)?.label
+                    : '自动分配'}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2" role="group" aria-label="选择邮箱卡片颜色">
+                {ACCOUNT_COLOR_OPTIONS.map((opt) => {
+                  const activeColor = selectedColor === opt.key;
+                  return (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      title={opt.label}
+                      aria-label={`卡片颜色：${opt.label}`}
+                      aria-pressed={activeColor}
+                      onClick={() =>
+                        setSelectedColor((prev) => (prev === opt.key ? null : opt.key))
+                      }
+                      className={`h-5 w-5 cursor-pointer rounded-full transition ${
+                        activeColor
+                          ? 'scale-110 ring-2 ring-[var(--text-primary)]/70 ring-offset-2 ring-offset-[var(--bg-elevated)]'
+                          : 'opacity-80 hover:scale-110 hover:opacity-100'
+                      }`}
+                      style={{ backgroundColor: opt.dot }}
+                    />
+                  );
+                })}
+              </div>
             </div>
 
             {/* 可折叠高级设置 */}

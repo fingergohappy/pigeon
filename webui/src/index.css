@@ -222,6 +222,15 @@
     animation: pigeon-shimmer 1.6s ease-in-out infinite;
   }
 
+  .msg-card {
+    background-color: var(--item-bg, var(--card-bg));
+    border-color: var(--item-border, var(--card-border));
+  }
+
+  .msg-card:hover {
+    border-color: var(--item-border-hover, var(--card-border-hover));
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .skeleton-bar {
       animation: none;
