@@ -69,7 +69,7 @@ export function OutboxView({ items, pendingOnly, loading, onTogglePending, onRef
           </div>
           <div>
             <h2 className="text-sm font-semibold text-[var(--text-primary)]">发件队列</h2>
-            <p className="text-[11px] text-[var(--text-muted)]">双阶段幂等发信与归档状态</p>
+            <p className="text-[11px] text-[var(--text-muted)]">追踪已提交邮件的发送与归档进度</p>
           </div>
         </div>
         <div className="flex items-center gap-2">
@@ -134,9 +134,8 @@ export function OutboxView({ items, pendingOnly, loading, onTogglePending, onRef
                         </span>
                       </td>
                       <td className="px-4 py-3 text-[var(--text-primary)]">
-                        <div className="font-medium">{item.subject}</div>
-                        <div className="font-mono text-[10px] text-[var(--text-muted)]">
-                          {item.idempotency_key}
+                        <div className="font-medium" title={`任务标识：${item.idempotency_key}`}>
+                          {item.subject}
                         </div>
                       </td>
                       <td className="px-4 py-3 text-[var(--text-secondary)]">

@@ -121,7 +121,7 @@ function partitionAccountFolders(list: Folder[]): {
 function accountStateLabel(state: string): string {
   switch (state) {
     case 'idle':
-      return '空闲';
+      return '已连接';
     case 'connecting':
       return '连接中';
     case 'syncing':
@@ -214,6 +214,7 @@ export default function App() {
 
   const [showConnModal, setShowConnModal] = useState(false);
   const [showAccountsModal, setShowAccountsModal] = useState(false);
+  const [accountPreset, setAccountPreset] = useState<string>('gmail');
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -301,7 +302,7 @@ export default function App() {
   const handleApiError = useCallback(
     (err: unknown) => {
       if (err instanceof PigeonApiError && err.code === 'UNAUTHORIZED') {
-        setAuthError('需要有效的 Bearer API Token，点击左下角节点按钮配置');
+        setAuthError('请先输入访问密钥以连接邮件服务');
         setShowConnModal(true);
       } else {
         showToast(`错误：${(err as Error).message}`);
@@ -993,7 +994,7 @@ export default function App() {
 
   const handleUpsertAccount = async (params: Record<string, unknown>) => {
     await rpcCall(activeProfile, 'upsert_account', params);
-    showToast(`邮箱 ${String(params.id)} 已保存并热加载`);
+    showToast(`${String(params.display_name || params.id)} 已保存并连接`);
     await loadBootstrap();
     if (params.id) {
       void loadFolders(String(params.id));
@@ -1456,7 +1457,7 @@ export default function App() {
             onClick={() => setShowConnModal(true)}
             className="rounded-md bg-black/5 px-2.5 py-1 font-medium transition hover:bg-black/10"
           >
-            配置 Token
+            输入密钥
           </button>
         </div>
       )}
@@ -1555,8 +1556,8 @@ export default function App() {
                         onClick={() => setSearchRemote((r) => !r)}
                         title={
                           searchRemote
-                            ? '当前为全邮箱远程搜索，点击切换本地缓存'
-                            : '当前为本地 FTS5 搜索，点击切换远程全邮箱'
+                            ? '搜索邮箱全部历史邮件，点击切换为仅搜索本地缓存'
+                            : '搜索本地已缓存邮件（秒出结果），点击切换为全邮箱搜索'
                         }
                         className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium transition ${
                           searchRemote
@@ -1853,13 +1854,76 @@ export default function App() {
           </section>
         )}
 
-        {/* 右栏：阅读区 / 发件队列 */}
+        {/* 右栏：阅读区 / 首次欢迎引导 / 发件队列 */}
         <main
           className={`${
-            view === 'outbox' || showMobileDetail ? 'flex' : 'hidden md:flex'
+            view === 'outbox' || showMobileDetail || authError || (status && accounts.length === 0)
+              ? 'flex'
+              : 'hidden md:flex'
           } min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]`}
         >
-          {view === 'outbox' ? (
+          {authError ? (
+            <div className="flex h-full flex-col items-center justify-center gap-5 bg-[var(--bg-canvas)] px-6 text-center">
+              <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-[var(--accent)] text-white shadow-sm">
+                <Mail className="h-7 w-7 stroke-[1.75]" />
+              </div>
+              <div className="max-w-sm space-y-1.5">
+                <h2 className="text-lg font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
+                  欢迎使用 Pigeon
+                </h2>
+                <p className="text-xs leading-relaxed text-[var(--text-muted)]">
+                  输入一次访问密钥即可连接你的邮件服务；如果你有{' '}
+                  <code className="rounded bg-[var(--bg-subtle)] px-1 py-0.5 font-mono text-[var(--text-secondary)]">
+                    #token=...
+                  </code>{' '}
+                  一键登录链接，直接打开即可自动配好。
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowConnModal(true)}
+                className="inline-flex items-center gap-2 rounded-xl bg-[var(--accent)] px-5 py-2.5 text-sm font-medium text-white shadow-xs transition hover:bg-[var(--accent-hover)]"
+              >
+                输入访问密钥
+              </button>
+            </div>
+          ) : status && accounts.length === 0 && view !== 'outbox' ? (
+            <div className="flex h-full flex-col items-center justify-center gap-6 bg-[var(--bg-canvas)] px-6 text-center">
+              <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-[var(--border)] bg-[var(--accent-soft)] text-[var(--accent-text)]">
+                <Mail className="h-7 w-7 stroke-[1.75]" />
+              </div>
+              <div className="max-w-md space-y-1.5">
+                <h2 className="text-lg font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
+                  添加你的第一个邮箱
+                </h2>
+                <p className="text-xs leading-relaxed text-[var(--text-muted)]">
+                  选一个常用邮箱，输入地址和应用密码 / 授权码就能立即收发邮件，无需配置服务器。
+                </p>
+              </div>
+              <div className="grid w-full max-w-md grid-cols-2 gap-2.5 sm:grid-cols-3">
+                {[
+                  { key: 'gmail', label: 'Gmail' },
+                  { key: 'qq', label: 'QQ 邮箱' },
+                  { key: '163', label: '网易 163' },
+                  { key: 'outlook', label: 'Outlook' },
+                  { key: 'fastmail', label: 'Fastmail' },
+                  { key: 'custom', label: '其他邮箱' },
+                ].map((p) => (
+                  <button
+                    key={p.key}
+                    type="button"
+                    onClick={() => {
+                      setAccountPreset(p.key);
+                      setShowAccountsModal(true);
+                    }}
+                    className="rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]/60 px-3 py-3 text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--accent)]/40 hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)]"
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : view === 'outbox' ? (
             <div className="flex h-full flex-col">
               <div className="flex shrink-0 items-center border-b border-[var(--border)] px-3 py-2 md:hidden">
                 <button
@@ -1963,9 +2027,13 @@ export default function App() {
         <AccountsModal
           accounts={accounts}
           statuses={status?.accounts ?? []}
+          initialPreset={accountPreset}
           onUpsert={handleUpsertAccount}
           onDelete={handleDeleteAccount}
-          onClose={() => setShowAccountsModal(false)}
+          onClose={() => {
+            setShowAccountsModal(false);
+            setAccountPreset('gmail');
+          }}
         />
       )}
 
