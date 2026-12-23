@@ -183,7 +183,7 @@ function ListSkeleton() {
       {Array.from({ length: 8 }).map((_, i) => (
         <div
           key={i}
-          className="flex items-start gap-3 rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] p-3 shadow-[var(--shadow-card)]"
+          className="flex items-start gap-3 rounded-[14px] border border-[var(--card-border)] bg-[var(--card-bg)] p-3.5 shadow-[var(--shadow-card)]"
         >
           <div className="skeleton-bar mt-0.5 h-8 w-8 shrink-0 rounded-full" />
           <div className="min-w-0 flex-1 space-y-2">
@@ -1506,14 +1506,9 @@ export default function App() {
                   <h1 className="truncate text-[15px] font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
                     {currentListTitle}
                   </h1>
-                  <span className="tabular-nums rounded-full bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                  <span className="tabular-nums text-xs font-normal text-[var(--text-muted)]">
                     {visibleMessages.length}
                   </span>
-                  {isUnified && (
-                    <span className="shrink-0 rounded-full border border-[var(--border)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-muted)]">
-                      全部邮箱
-                    </span>
-                  )}
                 </div>
                 <button
                   type="button"
@@ -1573,8 +1568,8 @@ export default function App() {
                     </div>
                   </form>
 
-                  {/* 快捷过滤 chips */}
-                  <div className="mt-2 flex items-center gap-1.5">
+                  {/* 分段过滤条 */}
+                  <div className="mt-2 inline-flex items-center rounded-lg bg-[var(--bg-subtle)] p-0.5">
                     {(
                       [
                         { id: 'all', label: '全部' },
@@ -1591,10 +1586,10 @@ export default function App() {
                           key={chip.id}
                           type="button"
                           onClick={() => setListFilter(chip.id)}
-                          className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition ${
+                          className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
                             active
-                              ? 'bg-[var(--text-primary)] text-[var(--bg-canvas)]'
-                              : 'bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                              ? 'bg-[var(--bg-canvas)] text-[var(--text-primary)] shadow-[0_1px_2px_rgba(0,0,0,0.06)]'
+                              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                           }`}
                         >
                           {chip.label}
@@ -1721,20 +1716,12 @@ export default function App() {
                         key={`${m.accountId}-${m.folder}-${m.uid}`}
                         type="button"
                         onClick={() => void openMessage(m)}
-                        className={`relative flex w-full items-start gap-3 overflow-hidden rounded-xl border p-3 text-left transition duration-150 ${
+                        className={`flex w-full items-start gap-3 rounded-[14px] border p-3.5 text-left transition duration-150 ${
                           active
-                            ? 'border-[var(--accent)]/40 bg-[var(--bg-active)] shadow-[var(--shadow-card-active)] ring-1 ring-[var(--accent)]/20'
-                            : !seen && view !== 'drafts'
-                              ? 'border-[var(--border-strong)]/80 bg-[var(--bg-elevated)] shadow-[var(--shadow-card)] hover:border-[var(--accent)]/35 hover:shadow-[var(--shadow-card-hover)]'
-                              : 'border-[var(--border)]/80 bg-[var(--bg-elevated)] shadow-[var(--shadow-card)] hover:border-[var(--border-strong)] hover:shadow-[var(--shadow-card-hover)]'
+                            ? 'border-[var(--accent)]/35 bg-[var(--bg-active)]'
+                            : 'border-[var(--card-border)] bg-[var(--card-bg)] shadow-[var(--shadow-card)] hover:border-[var(--card-border-hover)]'
                         }`}
                       >
-                        {!seen && view !== 'drafts' && (
-                          <span
-                            aria-hidden="true"
-                            className="absolute inset-y-2.5 left-0 w-[3px] rounded-r-full bg-[var(--accent)]"
-                          />
-                        )}
                         <div
                           className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold"
                           style={{ backgroundColor: tone.bg, color: tone.fg }}
@@ -1743,7 +1730,7 @@ export default function App() {
                           {initials}
                         </div>
 
-                        <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="min-w-0 flex-1 space-y-1">
                           <div className="flex items-center justify-between gap-2">
                             <div className="flex min-w-0 items-center gap-1.5">
                               {view === 'drafts' ? (
@@ -1767,7 +1754,7 @@ export default function App() {
                               <span
                                 className={`truncate text-[13px] ${
                                   seen && view !== 'drafts'
-                                    ? 'font-medium text-[var(--text-secondary)]'
+                                    ? 'font-normal text-[var(--text-secondary)]'
                                     : 'font-semibold text-[var(--text-primary)]'
                                 }`}
                               >
@@ -1779,26 +1766,6 @@ export default function App() {
                                   className="h-3 w-3 shrink-0 fill-amber-400 text-amber-400"
                                 />
                               )}
-                              {isUnified && (() => {
-                                const accTone = getAccountTone(m.accountId);
-                                return (
-                                  <span
-                                    className="inline-flex shrink-0 items-center gap-1 rounded border px-1 py-0.5 font-mono text-[9px] font-medium leading-none"
-                                    style={{
-                                      backgroundColor: accTone.bg,
-                                      color: accTone.fg,
-                                      borderColor: accTone.border,
-                                    }}
-                                  >
-                                    <span
-                                      className="h-1.5 w-1.5 rounded-full"
-                                      style={{ backgroundColor: accTone.dot }}
-                                      aria-hidden="true"
-                                    />
-                                    {m.accountId}
-                                  </span>
-                                );
-                              })()}
                             </div>
                             <span className="tabular-nums shrink-0 text-[11px] text-[var(--text-muted)]">
                               {formatDateShort(m.date)}
@@ -1806,28 +1773,43 @@ export default function App() {
                           </div>
 
                           <div
-                            className={`text-[13px] leading-[1.38] ${
+                            className={`text-[13px] leading-[1.4] ${
                               m.preview?.trim() ? 'truncate' : 'line-clamp-2'
                             } ${
                               seen && view !== 'drafts'
-                                ? 'font-normal text-[var(--text-primary)]'
-                                : 'font-semibold text-[var(--text-primary)]'
+                                ? 'font-normal text-[var(--text-primary)]/90'
+                                : 'font-medium text-[var(--text-primary)]'
                             }`}
                           >
                             {m.subject || '（无主题）'}
                           </div>
 
-                          {(subLine || m.has_attachments) && (
+                          {(subLine || m.has_attachments || isUnified) && (
                             <div className="flex items-center justify-between gap-2 pt-0.5">
-                              <span className="truncate text-[12px] text-[var(--text-muted)]">
+                              <span className="truncate text-[11.5px] text-[var(--text-muted)]">
                                 {subLine}
                               </span>
-                              {m.has_attachments && (
-                                <Paperclip
-                                  aria-label="含附件"
-                                  className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
-                                />
-                              )}
+                              <span className="flex shrink-0 items-center gap-2">
+                                {m.has_attachments && (
+                                  <Paperclip
+                                    aria-label="含附件"
+                                    className="h-3 w-3 shrink-0 text-[var(--text-muted)]"
+                                  />
+                                )}
+                                {isUnified && (() => {
+                                  const accTone = getAccountTone(m.accountId);
+                                  return (
+                                    <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-[var(--text-muted)]">
+                                      <span
+                                        className="h-1.5 w-1.5 rounded-full"
+                                        style={{ backgroundColor: accTone.dot }}
+                                        aria-hidden="true"
+                                      />
+                                      {m.accountId}
+                                    </span>
+                                  );
+                                })()}
+                              </span>
                             </div>
                           )}
                         </div>
@@ -1842,7 +1824,7 @@ export default function App() {
                         type="button"
                         disabled={loadingMore}
                         onClick={() => void loadList({ append: true })}
-                        className="flex w-full items-center justify-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] px-3 py-2 text-xs font-medium text-[var(--text-primary)] shadow-[var(--shadow-card)] transition hover:border-[var(--border-strong)] hover:shadow-[var(--shadow-card-hover)] disabled:opacity-50"
+                        className="flex w-full items-center justify-center gap-2 rounded-[14px] border border-[var(--card-border)] bg-[var(--card-bg)] px-3 py-2 text-xs font-medium text-[var(--text-primary)] shadow-[var(--shadow-card)] transition hover:border-[var(--card-border-hover)] disabled:opacity-50"
                       >
                         {loadingMore ? (
                           <>

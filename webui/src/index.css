@@ -7,24 +7,19 @@
 
   /* Semantic surfaces & inks — Swiss Editorial Minimalism + Inbox Blue */
   --bg-rail: light-dark(#f6f6f4, #121214);
-  --bg-list: light-dark(#f5f5f2, #121215);
+  --bg-list: light-dark(#f5f5f7, #111113);
   --bg-canvas: light-dark(#ffffff, #161618);
   --bg-elevated: light-dark(#ffffff, #1d1d21);
   --bg-subtle: light-dark(#f1f1ee, #202025);
   --bg-hover: light-dark(#ecece8, #27272d);
   --bg-active: light-dark(#eef4ff, rgba(59, 130, 246, 0.16));
 
+  --card-bg: light-dark(#ffffff, #1a1a1e);
+  --card-border: light-dark(rgba(20, 20, 19, 0.07), rgba(255, 255, 255, 0.07));
+  --card-border-hover: light-dark(rgba(20, 20, 19, 0.14), rgba(255, 255, 255, 0.14));
   --shadow-card: light-dark(
-    0 1px 2px rgba(20, 20, 19, 0.04),
-    0 1px 2px rgba(0, 0, 0, 0.28)
-  );
-  --shadow-card-hover: light-dark(
-    0 4px 12px -4px rgba(20, 20, 19, 0.10),
-    0 6px 16px -6px rgba(0, 0, 0, 0.50)
-  );
-  --shadow-card-active: light-dark(
-    0 4px 14px -4px rgba(37, 99, 235, 0.18),
-    0 6px 18px -6px rgba(59, 130, 246, 0.25)
+    0 1px 2px rgba(0, 0, 0, 0.03),
+    0 1px 2px rgba(0, 0, 0, 0.24)
   );
 
   --border: light-dark(#e6e6e1, #2a2a31);
