@@ -1,0 +1,140 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-rust:
+    name: Build (${{ matrix.artifact_name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - artifact_name: linux-arm64
+            os: ubuntu-22.04
+            target: aarch64-unknown-linux-gnu
+            apt_pkg: gcc-aarch64-linux-gnu
+            linker_env: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER
+            cc_env: CC_aarch64_unknown_linux_gnu
+            ar_env: AR_aarch64_unknown_linux_gnu
+            cc: aarch64-linux-gnu-gcc
+            ar: aarch64-linux-gnu-ar
+          - artifact_name: linux-armv7
+            os: ubuntu-22.04
+            target: armv7-unknown-linux-gnueabihf
+            apt_pkg: gcc-arm-linux-gnueabihf
+            linker_env: CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER
+            cc_env: CC_armv7_unknown_linux_gnueabihf
+            ar_env: AR_armv7_unknown_linux_gnueabihf
+            cc: arm-linux-gnueabihf-gcc
+            ar: arm-linux-gnueabihf-ar
+          - artifact_name: linux-amd64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - artifact_name: macos-arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install cross-compiler
+        if: matrix.apt_pkg != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends "${{ matrix.apt_pkg }}"
+
+      - name: Build release binary
+        shell: bash
+        run: |
+          if [ -n "${{ matrix.linker_env }}" ]; then
+            export "${{ matrix.linker_env }}=${{ matrix.cc }}"
+            export "${{ matrix.cc_env }}=${{ matrix.cc }}"
+            export "${{ matrix.ar_env }}=${{ matrix.ar }}"
+          fi
+          cargo build --release --locked --target "${{ matrix.target }}" --bin pigeon
+
+      - name: Package binary
+        shell: bash
+        run: |
+          mkdir -p dist
+          tar -czf "dist/pigeon-${{ matrix.artifact_name }}.tar.gz" -C "target/${{ matrix.target }}/release" pigeon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pigeon-${{ matrix.artifact_name }}
+          path: dist/pigeon-${{ matrix.artifact_name }}.tar.gz
+          if-no-files-found: error
+
+  build-webui:
+    name: Build (webui)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: webui/pnpm-lock.yaml
+
+      - name: Install dependencies and build WebUI
+        working-directory: webui
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm build
+
+      - name: Package WebUI
+        run: |
+          mkdir -p dist
+          tar -czf dist/pigeon-webui.tar.gz -C webui/dist .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pigeon-webui
+          path: dist/pigeon-webui.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-rust, build-webui]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate checksums
+        working-directory: release-assets
+        run: sha256sum *.tar.gz > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" release-assets/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes
