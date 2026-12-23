@@ -10,16 +10,14 @@ permissions:
   contents: write
 
 jobs:
-  build-rust:
+  build-linux:
     name: Build (${{ matrix.artifact_name }})
-    runs-on: ${{ matrix.os }}
-    continue-on-error: ${{ matrix.optional == true }}
+    runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
       matrix:
         include:
           - artifact_name: linux-arm64
-            os: ubuntu-22.04
             target: aarch64-unknown-linux-gnu
             apt_pkg: "gcc-aarch64-linux-gnu libc6-dev-arm64-cross"
             linker_env: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER
@@ -27,8 +25,8 @@ jobs:
             ar_env: AR_aarch64_unknown_linux_gnu
             cc: aarch64-linux-gnu-gcc
             ar: aarch64-linux-gnu-ar
+            strip: aarch64-linux-gnu-strip
           - artifact_name: linux-armv7
-            os: ubuntu-22.04
             target: armv7-unknown-linux-gnueabihf
             apt_pkg: "gcc-arm-linux-gnueabihf libc6-dev-armhf-cross"
             linker_env: CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER
@@ -36,13 +34,10 @@ jobs:
             ar_env: AR_armv7_unknown_linux_gnueabihf
             cc: arm-linux-gnueabihf-gcc
             ar: arm-linux-gnueabihf-ar
+            strip: arm-linux-gnueabihf-strip
           - artifact_name: linux-amd64
-            os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-          - artifact_name: macos-arm64
-            os: macos-15
-            target: aarch64-apple-darwin
-            optional: true
+            strip: strip
 
     steps:
       - uses: actions/checkout@v4
@@ -70,6 +65,7 @@ jobs:
             export "${{ matrix.ar_env }}=${{ matrix.ar }}"
           fi
           cargo build --release --locked --target "${{ matrix.target }}" --bin pigeon
+          "${{ matrix.strip }}" "target/${{ matrix.target }}/release/pigeon"
 
       - name: Package binary
         shell: bash
@@ -120,7 +116,7 @@ jobs:
   release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-rust, build-webui]
+    needs: [build-linux, build-webui]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v4
@@ -140,3 +136,42 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" \
             --title "${GITHUB_REF_NAME}" \
             --generate-notes
+
+  build-macos:
+    name: Build (macos-arm64)
+    runs-on: macos-15
+    continue-on-error: true
+    needs: [release]
+    if: always() && (github.event_name == 'workflow_dispatch' || needs.release.result == 'success')
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: aarch64-apple-darwin
+
+      - name: Build and package macOS binary
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin --bin pigeon
+          strip target/aarch64-apple-darwin/release/pigeon
+          mkdir -p dist
+          tar -czf dist/pigeon-macos-arm64.tar.gz -C target/aarch64-apple-darwin/release pigeon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pigeon-macos-arm64
+          path: dist/pigeon-macos-arm64.tar.gz
+          if-no-files-found: error
+
+      - name: Attach macOS asset to Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${GITHUB_REF_NAME}" dist/pigeon-macos-arm64.tar.gz \
+            --repo "${GITHUB_REPOSITORY}" \
+            --clobber
