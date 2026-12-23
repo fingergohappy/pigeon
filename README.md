@@ -86,6 +86,7 @@ Single native binary mail engine + thin CLI + optional Mihomo-style external Web
 | `crates/pigeon` | Single binary entrypoint (`pigeon daemon` and `pigeon <cmd>`) |
 | `webui/` | Optional Mihomo-style external WebUI (Vite + React 19 + Tailwind CSS v4 + `DOMPurify`; build output `webui/dist/` is gitignored) |
 | `deploy/` | Background service templates: `pigeon.service` (Linux `systemd`) and `com.pigeon.daemon.plist` (macOS `launchd`) |
+| `skills/pigeon/` | Standard Agent Skill (`SKILL.md`) for local Unix Socket CLI and remote HTTP JSON-RPC / `curl` workflows |
 
 ---
 
@@ -240,6 +241,23 @@ sed "s|YOUR_USER|$USER|g" deploy/com.pigeon.daemon.plist \
   > ~/Library/LaunchAgents/com.pigeon.daemon.plist
 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.pigeon.daemon.plist
 launchctl print "gui/$(id -u)/com.pigeon.daemon"
+```
+
+---
+
+## Agent Skill
+
+Install the bundled [skills/pigeon/SKILL.md](skills/pigeon/SKILL.md) (covers both local Unix Socket CLI and remote HTTP JSON-RPC / `curl` usage, plus send/delete confirmation and credential-isolation guardrails) into your coding agents:
+
+```bash
+# Claude Code
+ln -sfn "$PWD/skills/pigeon" ~/.claude/skills/pigeon
+
+# Codex
+ln -sfn "$PWD/skills/pigeon" ~/.codex/skills/pigeon
+
+# Antigravity (agy)
+ln -sfn "$PWD/skills/pigeon" ~/.gemini/config/skills/pigeon
 ```
 
 ---

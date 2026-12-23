@@ -87,6 +87,7 @@
 | `crates/pigeon` | 单二进制入口（`pigeon daemon` 与 `pigeon <cmd>`） |
 | `webui/` | 可选 Mihomo 式外置 WebUI（Vite + React 19 + Tailwind CSS v4 + `DOMPurify`；构建产物 `webui/dist/` 不入库） |
 | `deploy/` | 后台常驻服务模板：`pigeon.service`（Linux `systemd`）与 `com.pigeon.daemon.plist`（macOS `launchd`） |
+| `skills/pigeon/` | 标准 Agent Skill（`SKILL.md`），覆盖本机 Unix Socket CLI 与远程 HTTP JSON-RPC / `curl` 双模式调用 |
 
 ---
 
@@ -241,6 +242,25 @@ sed "s|YOUR_USER|$USER|g" deploy/com.pigeon.daemon.plist \
   > ~/Library/LaunchAgents/com.pigeon.daemon.plist
 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.pigeon.daemon.plist
 launchctl print "gui/$(id -u)/com.pigeon.daemon"
+```
+
+---
+
+## Agent Skill
+
+仓库自带标准技能文件 [skills/pigeon/SKILL.md](skills/pigeon/SKILL.md)（同时覆盖本机 Unix Socket CLI、远程 `--url` / `[client]` HTTP 模式和零依赖 `curl` 远程调用，并内置发信/删信前必须确认、强制幂等键、绝不读取凭证文件等安全护栏）。
+
+软链安装到常用 Agent：
+
+```bash
+# Claude Code
+ln -sfn "$PWD/skills/pigeon" ~/.claude/skills/pigeon
+
+# Codex
+ln -sfn "$PWD/skills/pigeon" ~/.codex/skills/pigeon
+
+# Antigravity (agy)
+ln -sfn "$PWD/skills/pigeon" ~/.gemini/config/skills/pigeon
 ```
 
 ---
