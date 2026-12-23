@@ -1,54 +1,55 @@
 # Pigeon
 
-**面向人类与 AI Agent 的超轻量原生 Rust 邮件客户端**  
-*A lightweight, pure-Rust daemonized mail client built for both humans and AI agents.*
+**English** | [简体中文](README.zh-CN.md)
 
-单二进制常驻邮件引擎 + 极薄 CLI + 可选 Mihomo 式外置 WebUI：
-- **实测物理内存仅 ~8.7 MB**，空闲 CPU **0.0%**，零 JS / Python / OpenSSL / `aws-lc-rs` 运行时依赖（纯 `rustls` + `ring` + 内嵌 SQLite WAL & FTS5）。
-- 全工作区强制 `#![forbid(unsafe_code)]`，编译期隔离 CLI 与 Daemon。
-- **Linux 优先、兼顾 macOS**：支持本机 Unix Socket (`0600`)、远程 HTTP JSON-RPC + SSE 双栈以及无头 `systemd` 部署。
+**A lightweight, pure-Rust daemonized mail client built for both humans and AI agents.**
 
----
-
-## 为什么选择 Pigeon？
-
-### 给 AI Agent 用
-- **毫秒级极薄 CLI + 结构化输出**：所有命令支持 `--json`，配合语义化退出码（如 Daemon 未运行返回 `6`），不绑定 MCP，任何脚本或 Agent 都能直接调用。
-- **实时事件流**：`pigeon watch --json`（本机 Socket / 远程 SSE）基于 `IMAP IDLE` 实时推送新邮件与状态变更。
-- **双阶段幂等 Outbox**：发信强制携带 `idempotency_key`，状态机流转 `Queued → Sending → Sent → ArchivedInSent`，即便保存「已发送」目录失败也绝不重复发信。
-- **凭证彻底隔离**：密码、App Password 与 OAuth2 Token 只由 Daemon 进程持有（支持 `env` / `0600` 文件 / 无 shell 外部命令），Agent 永远接触不到敏感凭证。
-- **远程可调用**：可选 `[server] mode = "both" | "http"` 暴露 `POST /rpc` + `SSE /events` + `GET /healthz`，强制常量时间 Bearer Token 鉴权。
-
-### 给人类用
-- **Mihomo 式外置 WebUI**（`webui/`，Vite + React 19 + Tailwind CSS v4）：独立构建为静态资源并由 Daemon 的 `--external-ui` 托管在 `/ui/`，零前端依赖污染后端内存。
-- **统一收件箱与多账号**：默认「所有邮件」聚合视图、每账号独立色标、可折叠目录树、点击账号即编辑热加载（无需重启 Daemon）。
-- **跨目录毫秒级秒开**：本地 SQLite 正文缓存支持按同账号 `message_id` 跨目录复用（如 `INBOX` ↔ `[Gmail]/All Mail`），搭配 `IDLE` 宽限窗口与免重复 `EXAMINE`，打开已缓存邮件仅需 **1–2 ms**。
-- **隐私与安全渲染**：`DOMPurify` 清洗 HTML 邮件，默认拦截远程外链图片（支持单封放行、信任发件人白名单与全局开关）。
-- **完整草稿体验**：支持保存无收件人/无主题的半成品草稿、2.5 秒防抖自动保存、原位 `replace_uid` 替换（零重复草稿）、发送后自动清理及一键丢弃。
-- **舒适交互**：浅色 / 深色 / 跟随系统主题、键盘快捷键（`C` 写邮件、`/` 搜索、`J`/`K` 切换、`R` 回复）、响应式移动端布局，以及 `#token=...&name=...` URL Fragment 一键自动配好节点。
+Single native binary mail engine + thin CLI + optional Mihomo-style external WebUI (`webui/` source is included in this repository):
+- **~8.7 MB physical RAM footprint** and **0.0% idle CPU** in real-world 2-account Gmail testing; zero JS / Python / OpenSSL / `aws-lc-rs` runtime dependencies (pure `rustls` + `ring` + bundled SQLite WAL & FTS5).
+- `#![forbid(unsafe_code)]` across the entire workspace, with compile-time isolation between the CLI and daemon.
+- **Linux-first, macOS-ready**: local Unix Domain Socket (`0600`), remote HTTP JSON-RPC + SSE dual-stack, and ready-to-use `systemd` & `launchd` service templates.
 
 ---
 
-## 协议、认证与搜索支持
+## Why Pigeon?
 
-- **收发协议**
-  - **IMAP / SMTP**（App Password / 授权码，纯 `rustls` 隐式 TLS / STARTTLS）
-  - **OAuth2（`XOAUTH2` + `refresh_token` 后台自动续期）**：Google（Gmail / Workspace）与 Microsoft（Outlook / Hotmail / Microsoft 365）
-  - **原生 HTTP API 后端**：**Gmail REST API v1**、**Microsoft Graph API v1.0**、**JMAP (RFC 8620/8621)**
-- **邮件能力**
-  - RFC 6154 `SPECIAL-USE` 自动发现 `\Drafts` / `\Sent` / `\All` / `\Trash` 等目录，兼容 IMAP Modified `UTF-7` 中文目录解码
-  - 标准 `\Draft \Seen` 原位草稿、线程回复（`Message-ID` / `In-Reply-To` / `References` / Reply-All）、群发限速（Mail Merge）、`--save-to` 指定归档、移动与 `\Seen` / `\Flagged` 标星/已读
-- **双模搜索**
-  - **本地**：SQLite `FTS5`（`trigram` 分词器，原生支持任意中文子串检索）+ 1–2 字 `LIKE` 兜底
-  - **远端**：IMAP `UID SEARCH`（Gmail 自动启用 `X-GM-RAW` 网页搜索语法与 `LITERAL+`）、Gmail API、JMAP、Microsoft Graph
+### Built for AI Agents
+- **Millisecond Thin CLI + Structured JSON**: Every command supports `--json` and semantic exit codes (e.g., exit code `6` when the daemon is unavailable). No MCP lock-in—any agent or shell script can drive it directly.
+- **Real-Time Event Stream**: `pigeon watch --json` (local Unix socket or remote SSE) streams live `IMAP IDLE` new-mail and account state events.
+- **Idempotent Two-Phase Outbox**: Sending requires an `idempotency_key` (`Queued → Sending → Sent → ArchivedInSent`), preventing duplicate sends even if archiving to `Sent` fails.
+- **Strict Credential Isolation**: Passwords, App Passwords, and OAuth2 tokens stay strictly inside the daemon (`env`, `0600` file, or shell-free `command`). Agents never touch secrets.
+- **Remote API**: Optional `[server] mode = "both" | "http"` exposes `POST /rpc`, `SSE /events`, and `GET /healthz` protected by constant-time Bearer token auth.
+
+### Built for Humans
+- **Mihomo-Style External WebUI** (`webui/`, Vite + React 19 + Tailwind CSS v4): Built separately into static files (`webui/dist/`) and served by the daemon at `/ui/` via `--external-ui`, adding zero frontend bloat to the backend process.
+- **Unified All Mail & Multi-Account**: First-class unified `All Mail` view, deterministic per-account color identity, collapsible folder trees, and click-to-edit hot account reloading without restarting the daemon.
+- **Instant Cross-Folder Reads**: SQLite body cache reuses message bodies across folders by `(account_id, message_id)` (e.g. `INBOX` ↔ `[Gmail]/All Mail`). Combined with an `IDLE` grace window and redundant `EXAMINE` elimination, cached opens take **1–2 ms**.
+- **Safe & Private Rendering**: HTML emails are sanitized with `DOMPurify`, blocking remote tracking images by default (with one-click reveal, trusted-sender allowlist, and global toggle).
+- **Complete Drafts Workflow**: Save incomplete drafts without recipients or subject, 2.5s debounced auto-save, in-place `replace_uid` updates (no duplicate drafts), auto-cleanup on send, and one-click discard.
+- **Ergonomic UI**: Light / Dark / System themes, keyboard shortcuts (`C` compose, `/` search, `J`/`K` navigate, `R` reply), responsive mobile layout, and `#token=...&name=...` URL fragment auto-configuration.
 
 ---
 
-## 架构概览（Cargo Workspace）
+## Protocols, Auth & Search
+
+- **Protocols & Authentication**
+  - **IMAP / SMTP** (App Passwords, pure `rustls` implicit TLS / STARTTLS)
+  - **OAuth2 (`XOAUTH2` + automatic `refresh_token` renewal)**: Google (Gmail / Workspace) and Microsoft (Outlook / Hotmail / Microsoft 365)
+  - **Native HTTP API Backends**: **Gmail REST API v1**, **Microsoft Graph API v1.0**, and **JMAP (RFC 8620/8621)**
+- **Mail Capabilities**
+  - RFC 6154 `SPECIAL-USE` folder discovery (`\Drafts`, `\Sent`, `\All`, `\Trash`, etc.) with IMAP Modified `UTF-7` folder decoding
+  - Standard `\Draft \Seen` drafts, threaded replies (`Message-ID` / `In-Reply-To` / `References` / Reply-All), rate-limited Mail Merge, `--save-to` archiving, moving, and `\Seen` / `\Flagged` flag updates
+- **Dual-Mode Search**
+  - **Local**: SQLite `FTS5` with the `trigram` tokenizer (supports arbitrary CJK substring search) plus a 1–2 char `LIKE` fallback
+  - **Remote**: IMAP `UID SEARCH` (automatic `X-GM-RAW` & `LITERAL+` on Gmail), Gmail API, JMAP, and Microsoft Graph
+
+---
+
+## Architecture (Cargo Workspace)
 
 ```text
   [ AI Agent / Terminal ]           [ Browser / Phone ]
-             │  (CLI: 毫秒启动)              │  (外置 WebUI: /ui/)
+             │  (Thin CLI)                   │  (External WebUI: /ui/)
              ▼                               ▼
      Unix Socket (0600)           HTTP JSON-RPC + SSE (Bearer Token)
              └──────────────┬────────────────┘
@@ -58,50 +59,51 @@
   │         │                            ▲             │
   │         ▼  mpsc / oneshot            │             │
   │  AccountActor (× N)  ────────────────┘             │
-  │  独占协议连接 / IDLE 推送 / NOOP 心跳 / 退避重连       │
+  │  Owned connection / IDLE push / NOOP / backoff     │
   │         │                            │             │
   │         ▼                            ▼             │
   │  mail-store (SQLite WAL + FTS5)   Protocol Crates  │
-  │  跨目录缓存 + 同步游标 + Outbox      IMAP/SMTP/JMAP/  │
-  │  (专用 OS 线程，零锁竞争)             Gmail/Graph      │
+  │  Cross-folder cache + Outbox      IMAP/SMTP/JMAP/  │
+  │  (Dedicated OS thread, lock-free) Gmail/Graph      │
   └────────────────────────────────────────────────────┘
 ```
 
-### Crate 与目录说明
+### Workspace Layout
 
-| 路径 | 职责 |
+| Path | Responsibility |
 | :--- | :--- |
-| `crates/mail-core` | 纯领域模型、强类型 Newtype（`AccountId` / `MessageUid` / `FolderPath`）、`SecretValue` 脱敏防泄漏、`MailBackend` / `MailSender` / `SecretStore` 抽象 |
-| `crates/mail-protocol` | CLI ↔ Daemon 编译期共享的强类型 RPC 与事件协议（NDJSON / HTTP JSON-RPC） |
-| `crates/mail-store` | SQLite WAL + Schema 自动迁移 + FTS5 `trigram` 全文索引 + 跨目录正文缓存复用 + Outbox 幂等状态机（专用 OS 线程） |
-| `crates/mail-imap` | 纯 `rustls` 异步 IMAP 客户端、`IMAP IDLE` 可优雅打断会话复用、RFC 6154、Modified `UTF-7`、MIME 草稿与解析、`X-GM-RAW` 搜索 |
-| `crates/mail-smtp` | 纯 `rustls` 异步 SMTP 发信（`lettre` 465/587）、线程回复与群发模板展开 |
-| `crates/mail-oauth` | Google / Microsoft OAuth2、纯 Rust PKCE (`S256`)、`XOAUTH2` SASL 与 `0600` Token 自动续期 |
-| `crates/mail-gmail` | 原生 Gmail REST API v1 后端与发信器 |
-| `crates/mail-graph` | 原生 Microsoft Graph REST API v1.0 后端与发信器 |
-| `crates/mail-jmap` | 原生 JMAP (RFC 8620/8621) 后端与发信器 |
-| `crates/mail-daemon` | 常驻引擎：Actor-per-Account、Outbox Worker、凭证隔离存储、Unix Socket 与 HTTP/SSE 双栈、热配账号与 `external_ui` 静态托管 |
-| `crates/mail-cli` | 极薄 CLI 客户端（零依赖 `mail-daemon`），支持 `--json` 与本机/远程透明切换 |
-| `crates/pigeon` | 单二进制入口（`pigeon daemon` 与 `pigeon <cmd>`） |
-| `webui/` | 可选 Mihomo 式外置 WebUI（Vite + React 19 + Tailwind CSS v4 + `DOMPurify`） |
+| `crates/mail-core` | Domain models, validated newtypes (`AccountId`, `MessageUid`, `FolderPath`), redacted `SecretValue`, and `MailBackend` / `MailSender` / `SecretStore` traits |
+| `crates/mail-protocol` | Compile-time shared typed RPC & event envelopes (NDJSON / HTTP JSON-RPC) |
+| `crates/mail-store` | SQLite WAL, transactional migrations, FTS5 `trigram` search, cross-folder body cache reuse, and idempotent Outbox state machine (dedicated OS thread) |
+| `crates/mail-imap` | Pure `rustls` async IMAP client, gracefully interruptible `IDLE` session reuse, RFC 6154, Modified `UTF-7`, MIME draft builder/parser, and `X-GM-RAW` search |
+| `crates/mail-smtp` | Pure `rustls` async SMTP sender (`lettre` 465/587), threaded reply builder, and Mail Merge |
+| `crates/mail-oauth` | Google / Microsoft OAuth2, pure-Rust PKCE (`S256`), `XOAUTH2` SASL, and `0600` token auto-refresh |
+| `crates/mail-gmail` | Native Gmail REST API v1 backend and sender |
+| `crates/mail-graph` | Native Microsoft Graph REST API v1.0 backend and sender |
+| `crates/mail-jmap` | Native JMAP (RFC 8620/8621) backend and sender |
+| `crates/mail-daemon` | Daemon engine: Actor-per-Account, Outbox Worker, isolated secret store, Unix/HTTP/SSE dual-stack, hot account config RPCs, and `external_ui` static hosting |
+| `crates/mail-cli` | Thin CLI client (zero dependency on `mail-daemon`) with `--json` and transparent local/remote mode |
+| `crates/pigeon` | Single binary entrypoint (`pigeon daemon` and `pigeon <cmd>`) |
+| `webui/` | Optional Mihomo-style external WebUI (Vite + React 19 + Tailwind CSS v4 + `DOMPurify`; build output `webui/dist/` is gitignored) |
+| `deploy/` | Background service templates: `pigeon.service` (Linux `systemd`) and `com.pigeon.daemon.plist` (macOS `launchd`) |
 
 ---
 
-## 快速开始
+## Quickstart
 
-### 1. 构建单二进制
+### 1. Build the Single Binary
 
 ```bash
 cargo build --release --bin pigeon
-# 推荐原子安装到内置盘 PATH 目录
+# Install atomically onto your internal disk PATH
 cp target/release/pigeon ~/.local/bin/pigeon.new
 chmod 755 ~/.local/bin/pigeon.new
 mv -f ~/.local/bin/pigeon.new ~/.local/bin/pigeon
 ```
 
-### 2. 配置账号（无明文密码）
+### 2. Configure an Account (No Plaintext Secrets)
 
-默认配置文件路径：`$PIGEON_CONFIG` → `$XDG_CONFIG_HOME/pigeon/config.toml` → `~/.pigeon/config.toml`。
+Config discovery order: `$PIGEON_CONFIG` → `$XDG_CONFIG_HOME/pigeon/config.toml` → `~/.pigeon/config.toml`.
 
 ```toml
 [[accounts]]
@@ -113,30 +115,29 @@ email = { name = "Alice", address = "alice@example.com" }
 host = "imap.example.com"
 port = 993
 tls = true
-# 设为 false 可关闭启动同步缓存，仅按需使用 search --remote
+# Set to false to skip startup cache sync and rely on `search --remote`
 # sync_on_start = false
 
-# 支持三种无头友好凭证来源：env / file（强制 0600）/ command（不经 shell）
+# Headless-friendly secret sources: env / file (0600 enforced) / command (no shell)
 [accounts.secret]
 kind = "file"
 path = "/home/user/.config/pigeon/work.secret"
 ```
 
-更多现成模板：
-- Gmail App Password：[examples/config.gmail-app-password.toml](examples/config.gmail-app-password.toml)
-- Gmail OAuth2（`XOAUTH2` & 原生 REST API）：[examples/config.gmail-oauth2.toml](examples/config.gmail-oauth2.toml)
-- Microsoft Graph（Outlook / M365）：[examples/config.microsoft-graph.toml](examples/config.microsoft-graph.toml)
-- JMAP（Fastmail / Stalwart）：[examples/config.jmap.toml](examples/config.jmap.toml)
-- 本机 Socket + 远程 HTTP 双栈：[examples/config.remote-http.toml](examples/config.remote-http.toml)
-- Linux `systemd` 用户级服务：[deploy/pigeon.service](deploy/pigeon.service)
+Ready-to-use config templates:
+- Gmail App Password: [examples/config.gmail-app-password.toml](examples/config.gmail-app-password.toml)
+- Gmail OAuth2 (`XOAUTH2` & Gmail REST API): [examples/config.gmail-oauth2.toml](examples/config.gmail-oauth2.toml)
+- Microsoft Graph (Outlook / M365): [examples/config.microsoft-graph.toml](examples/config.microsoft-graph.toml)
+- JMAP (Fastmail / Stalwart): [examples/config.jmap.toml](examples/config.jmap.toml)
+- Local socket + remote HTTP dual-stack: [examples/config.remote-http.toml](examples/config.remote-http.toml)
 
-### 3. 启动 Daemon 并使用 CLI
+### 3. Run the Daemon & CLI
 
 ```bash
-# 启动常驻 Daemon（默认监听 Unix Socket）
+# Start the daemon (Unix Domain Socket by default)
 pigeon daemon --config ~/.pigeon/config.toml
 
-# 任意命令支持 --json 输出给 Agent / 脚本消费
+# Every command supports --json for agents and scripts
 pigeon --json ping
 pigeon --json status
 pigeon --json accounts
@@ -145,7 +146,7 @@ pigeon --json list --account work --folder INBOX --limit 20
 pigeon --json read --account work --folder INBOX 1
 pigeon --json draft --account work --to bob@example.com --subject "Hello" --body "Draft body"
 pigeon --json send --account work --idempotency-key "req-001" --to bob@example.com --subject "Hi" --body "Hello"
-pigeon --json search --account work "关键词" --limit 20
+pigeon --json search --account work "keyword" --limit 20
 pigeon --json search --account gmail --remote "from:github after:2026/01/01" --limit 10
 pigeon --json move --account work --from INBOX --to Archive 1
 pigeon --json outbox --pending-only
@@ -153,31 +154,31 @@ pigeon --json watch
 pigeon --json shutdown
 ```
 
-### 4. 开启远程 HTTP API 与外置 WebUI（可选）
+### 4. Enable Remote HTTP API & External WebUI (Optional)
 
 ```bash
-# 生成 0600 API Token
+# Generate a 0600 API token
 mkdir -p ~/.pigeon
 openssl rand -hex 32 > ~/.pigeon/api.token
 chmod 600 ~/.pigeon/api.token
 
-# 构建外置 WebUI（产物为纯静态文件 webui/dist）
+# Build the external WebUI (outputs static files to webui/dist)
 cd webui && pnpm install && pnpm build && cd ..
 
-# 同时开启 Unix Socket + HTTP JSON-RPC/SSE + 外置 WebUI
+# Run dual-stack Unix Socket + HTTP JSON-RPC/SSE + WebUI hosting
 pigeon daemon --mode both \
   --listen 127.0.0.1:7878 \
   --api-token-file ~/.pigeon/api.token \
   --external-ui "$PWD/webui/dist"
 ```
 
-浏览器打开 `http://127.0.0.1:7878/ui/`，或直接访问带 Hash 的一键配置链接（前端读取后立即用 `history.replaceState` 清除地址栏参数）：
+Open `http://127.0.0.1:7878/ui/`, or use a one-click auto-config URL fragment (immediately stripped from the address bar via `history.replaceState`):
 
 ```text
 http://127.0.0.1:7878/ui/#token=<YOUR_TOKEN>&name=MyNode
 ```
 
-直接用 `curl` 调用：
+Call directly with `curl`:
 
 ```bash
 curl -s http://127.0.0.1:7878/healthz
@@ -187,10 +188,10 @@ curl -s -X POST http://127.0.0.1:7878/rpc \
   -d '{"method":"status"}'
 ```
 
-### 5. 无头 OAuth2 授权引导（可选）
+### 5. Headless OAuth2 Authorization (Optional)
 
 ```bash
-# Google Gmail OAuth2（支持手动粘贴回调 URL，或加 --listen 127.0.0.1:8765 自动捕获）
+# Google Gmail OAuth2 (paste redirect URL manually, or pass --listen 127.0.0.1:8765)
 pigeon auth authorize \
   --provider google \
   --account gmail \
@@ -208,7 +209,42 @@ pigeon auth authorize \
 
 ---
 
-## 开发与检查
+## Running as a Background Service
+
+### Linux (`systemd --user`)
+
+Template: [deploy/pigeon.service](deploy/pigeon.service) (hardened with `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem=strict`, and scoped `ReadWritePaths`).
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp deploy/pigeon.service ~/.config/systemd/user/pigeon.service
+systemctl --user daemon-reload
+systemctl --user enable --now pigeon
+systemctl --user status pigeon
+journalctl --user -u pigeon -f
+```
+
+To keep the daemon running after logout on a headless server:
+
+```bash
+loginctl enable-linger "$USER"
+```
+
+### macOS (`launchd` LaunchAgent)
+
+Template: [deploy/com.pigeon.daemon.plist](deploy/com.pigeon.daemon.plist) (auto-start at login and auto-restart on unexpected exit).
+
+```bash
+mkdir -p ~/Library/LaunchAgents ~/.pigeon
+sed "s|YOUR_USER|$USER|g" deploy/com.pigeon.daemon.plist \
+  > ~/Library/LaunchAgents/com.pigeon.daemon.plist
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.pigeon.daemon.plist
+launchctl print "gui/$(id -u)/com.pigeon.daemon"
+```
+
+---
+
+## Development & Checks
 
 ```bash
 cargo fmt --all -- --check
@@ -220,6 +256,6 @@ cd webui && npx tsc --noEmit && npm run build
 
 ---
 
-## 开源协议
+## License
 
-本项目基于 [MIT OR Apache-2.0](Cargo.toml) 双协议开源。
+Dual-licensed under [MIT OR Apache-2.0](Cargo.toml).
