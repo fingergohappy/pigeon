@@ -179,9 +179,12 @@ function mergeUniqueMessages(prev: AccountMessage[], incoming: AccountMessage[])
 
 function ListSkeleton() {
   return (
-    <div className="space-y-1 p-2" aria-busy="true" aria-hidden="true">
+    <div className="space-y-2 p-2.5" aria-busy="true" aria-hidden="true">
       {Array.from({ length: 8 }).map((_, i) => (
-        <div key={i} className="flex items-start gap-3 rounded-xl px-3 py-2.5">
+        <div
+          key={i}
+          className="flex items-start gap-3 rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] p-3 shadow-[var(--shadow-card)]"
+        >
           <div className="skeleton-bar mt-0.5 h-8 w-8 shrink-0 rounded-full" />
           <div className="min-w-0 flex-1 space-y-2">
             <div className="flex items-center justify-between gap-3">
@@ -1610,7 +1613,7 @@ export default function App() {
               {loadingList ? '正在加载邮件列表' : ''}
             </p>
 
-            <div className="flex-1 overflow-y-auto">
+            <div className="flex-1 overflow-y-auto bg-[var(--bg-list)]">
               {loadingList && messages.length === 0 ? (
                 <ListSkeleton />
               ) : visibleMessages.length === 0 ? (
@@ -1675,7 +1678,7 @@ export default function App() {
                   )}
                 </div>
               ) : (
-                <div className="space-y-0.5 p-2">
+                <div className="space-y-2 p-2.5">
                   {visibleMessages.map((m) => {
                     const seen = isSeen(m.flags);
                     const flagged = isFlagged(m.flags);
@@ -1718,12 +1721,20 @@ export default function App() {
                         key={`${m.accountId}-${m.folder}-${m.uid}`}
                         type="button"
                         onClick={() => void openMessage(m)}
-                        className={`flex w-full items-start gap-3 rounded-xl px-3 py-2.5 text-left transition ${
+                        className={`relative flex w-full items-start gap-3 overflow-hidden rounded-xl border p-3 text-left transition duration-150 ${
                           active
-                            ? 'bg-[var(--bg-active)] ring-1 ring-[var(--accent)]/20'
-                            : 'hover:bg-[var(--bg-subtle)]'
+                            ? 'border-[var(--accent)]/40 bg-[var(--bg-active)] shadow-[var(--shadow-card-active)] ring-1 ring-[var(--accent)]/20'
+                            : !seen && view !== 'drafts'
+                              ? 'border-[var(--border-strong)]/80 bg-[var(--bg-elevated)] shadow-[var(--shadow-card)] hover:border-[var(--accent)]/35 hover:shadow-[var(--shadow-card-hover)]'
+                              : 'border-[var(--border)]/80 bg-[var(--bg-elevated)] shadow-[var(--shadow-card)] hover:border-[var(--border-strong)] hover:shadow-[var(--shadow-card-hover)]'
                         }`}
                       >
+                        {!seen && view !== 'drafts' && (
+                          <span
+                            aria-hidden="true"
+                            className="absolute inset-y-2.5 left-0 w-[3px] rounded-r-full bg-[var(--accent)]"
+                          />
+                        )}
                         <div
                           className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold"
                           style={{ backgroundColor: tone.bg, color: tone.fg }}
@@ -1831,7 +1842,7 @@ export default function App() {
                         type="button"
                         disabled={loadingMore}
                         onClick={() => void loadList({ append: true })}
-                        className="flex w-full items-center justify-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]/70 px-3 py-2 text-xs font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                        className="flex w-full items-center justify-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] px-3 py-2 text-xs font-medium text-[var(--text-primary)] shadow-[var(--shadow-card)] transition hover:border-[var(--border-strong)] hover:shadow-[var(--shadow-card-hover)] disabled:opacity-50"
                       >
                         {loadingMore ? (
                           <>
