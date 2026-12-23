@@ -13,11 +13,11 @@
 # 可选值：local（仅 Unix Socket，默认） / http（仅 HTTP 端口） / both（两者同时开启）
 mode = "both"
 listen = "127.0.0.1:7878"
-api_token_file = "/home/finger/.pigeon/api.token"
+api_token_file = "/home/user/.pigeon/api.token"
 # 也可以改用环境变量：
 # api_token_env = "PIGEON_API_TOKEN"
 # 可选：Mihomo 风格外置 WebUI（先执行 `cd webui && pnpm install && pnpm build`）
-# external_ui = "/home/finger/code/pigeon/webui/dist"
+# external_ui = "/home/user/code/pigeon/webui/dist"
 # 可选：允许跨域访问的 Origin 列表（留空默认允许 "*"）
 # cors_origins = ["http://127.0.0.1:5173"]
 
@@ -26,5 +26,5 @@ api_token_file = "/home/finger/.pigeon/api.token"
 # 可选值：local（连本机 Unix Socket） / http（连远程 Daemon HTTP API）
 mode = "http"
 url = "http://127.0.0.1:7878"
-token_file = "/home/finger/.pigeon/api.token"
+token_file = "/home/user/.pigeon/api.token"
 # 临时切回本机可用：pigeon --client-mode local status 或 pigeon --socket /path/to.sock status

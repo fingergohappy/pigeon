@@ -15,4 +15,4 @@ protocol = "microsoft_graph"
 kind = "oauth2"
 provider = { type = "microsoft_graph" }
 client_id = "<AZURE_CLIENT_ID>"
-token_file = "/home/finger/.config/pigeon/outlook.token.json"
+token_file = "/home/user/.config/pigeon/outlook.token.json"

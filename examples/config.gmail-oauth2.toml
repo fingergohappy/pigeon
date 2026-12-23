@@ -30,7 +30,7 @@ kind = "oauth2"
 provider = { type = "google" }
 client_id = "YOUR_CLIENT_ID.apps.googleusercontent.com"
 client_secret_var = "PIGEON_GMAIL_CLIENT_SECRET"
-token_file = "/home/finger/.config/pigeon/gmail-token.json"
+token_file = "/home/user/.config/pigeon/gmail-token.json"
 
 # 模式 B：原生 Gmail REST API v1（纯 HTTPS 443，适合防火墙禁用 993/465/587 的服务器）
 # [[accounts]]
@@ -44,4 +44,4 @@ token_file = "/home/finger/.config/pigeon/gmail-token.json"
 # provider = { type = "google" }
 # client_id = "YOUR_CLIENT_ID.apps.googleusercontent.com"
 # client_secret_var = "PIGEON_GMAIL_CLIENT_SECRET"
-# token_file = "/home/finger/.config/pigeon/gmail-token.json"
+# token_file = "/home/user/.config/pigeon/gmail-token.json"
