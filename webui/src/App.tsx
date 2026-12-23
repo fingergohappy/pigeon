@@ -81,6 +81,24 @@ import {
 const PAGE_SIZE = 35;
 const ALL_ACCOUNTS = '__all__';
 
+function PigeonLogo({ className }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 64 64"
+      fill="none"
+      className={className}
+      aria-hidden="true"
+    >
+      <g transform="translate(1 0.5)">
+        <path d="M50 14L12 28.5L26.8 34.8L50 14Z" fill="#ffffff" />
+        <path d="M50 14L26.8 34.8L27.6 46L34.4 40.4L50 14Z" fill="#93c5fd" />
+        <path d="M27.6 46L34.4 40.4L30.2 37.4L27.6 46Z" fill="#bfdbfe" />
+        <path d="M50 14L30.2 37.4L37.5 50.5L50 14Z" fill="#eff6ff" />
+      </g>
+    </svg>
+  );
+}
+
 type MailboxView = 'all' | 'inbox' | 'flagged' | 'sent' | 'drafts' | 'folder' | 'outbox';
 type SpecialFolderKind = 'all' | 'inbox' | 'flagged' | 'sent' | 'drafts';
 type ListFilter = 'all' | 'unread' | 'attachments';
@@ -1126,8 +1144,8 @@ export default function App() {
       {/* 品牌栏 */}
       <div className="flex items-center justify-between px-4 pb-3 pt-4">
         <div className="flex items-center gap-2.5">
-          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--accent)] text-white shadow-xs">
-            <Mail className="h-4 w-4 stroke-[2]" />
+          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-gradient-to-br from-[#3b82f6] via-[#2563eb] to-[#1d4ed8] shadow-xs ring-1 ring-inset ring-white/15">
+            <PigeonLogo className="h-6 w-6" />
           </div>
           <span className="text-[15px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
             Pigeon
@@ -1923,8 +1941,8 @@ export default function App() {
         >
           {authError ? (
             <div className="flex h-full flex-col items-center justify-center gap-5 bg-[var(--bg-canvas)] px-6 text-center">
-              <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-[var(--accent)] text-white shadow-sm">
-                <Mail className="h-7 w-7 stroke-[1.75]" />
+              <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-[#3b82f6] via-[#2563eb] to-[#1d4ed8] shadow-sm ring-1 ring-inset ring-white/15">
+                <PigeonLogo className="h-12 w-12" />
               </div>
               <div className="max-w-sm space-y-1.5">
                 <h2 className="text-lg font-semibold tracking-[-0.02em] text-[var(--text-primary)]">

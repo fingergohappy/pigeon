@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="pigeon-bg" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3b82f6" />
+      <stop offset="55%" stop-color="#2563eb" />
+      <stop offset="100%" stop-color="#1d4ed8" />
+    </linearGradient>
+    <linearGradient id="wing-lower" x1="30" y1="30" x2="46" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f8fbff" />
+      <stop offset="100%" stop-color="#dbeafe" />
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="64" height="64" rx="15" fill="url(#pigeon-bg)" />
+  <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="14.25" stroke="#ffffff" stroke-opacity="0.18" stroke-width="1.5" />
+  <g transform="translate(1 0.5)">
+    <!-- Upper left wing -->
+    <path d="M50 14L12 28.5L26.8 34.8L50 14Z" fill="#ffffff" />
+    <!-- Center deep crease / keel -->
+    <path d="M50 14L26.8 34.8L27.6 46L34.4 40.4L50 14Z" fill="#93c5fd" />
+    <!-- Folded underside highlight -->
+    <path d="M27.6 46L34.4 40.4L30.2 37.4L27.6 46Z" fill="#bfdbfe" />
+    <!-- Lower right wing -->
+    <path d="M50 14L30.2 37.4L37.5 50.5L50 14Z" fill="url(#wing-lower)" />
+  </g>
+</svg>
