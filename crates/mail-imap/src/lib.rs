@@ -10,7 +10,9 @@ pub mod utf7;
 pub use client::{ImapAuth, ImapBackend, build_imap_search_query};
 pub use config::{ImapConfig, ImapSecurity};
 pub use draft::build_raw_draft;
-pub use parser::{map_imap_flag, parse_header_summary, parse_raw_message};
+pub use parser::{
+    extract_attachment_from_raw, map_imap_flag, parse_header_summary, parse_raw_message,
+};
 pub use special_use::{detect_special_use, find_drafts_folder, find_sent_folder};
 pub use utf7::decode_modified_utf7;
 
@@ -117,6 +119,7 @@ mod tests {
             ],
             attachments: vec![AttachmentInput {
                 path: tmp_path.clone(),
+                upload_id: None,
                 filename: Some("note.txt".to_owned()),
                 content_type: Some("text/plain".to_owned()),
             }],
@@ -219,5 +222,59 @@ mod tests {
             build_imap_search_query(cjk, false, false),
             "CHARSET UTF-8 TEXT \"安全提醒\""
         );
+    }
+
+    #[test]
+    fn extract_attachment_from_raw_supports_utf8_and_missing_part() {
+        let tmp_path = PathBuf::from(format!(
+            "/tmp/pigeon-imap-extract-{}.txt",
+            std::process::id()
+        ));
+        let payload = b"invoice pdf payload bytes 123";
+        fs::write(&tmp_path, payload).unwrap();
+
+        let from = EmailAddress::address_only("alice@example.com").unwrap();
+        let msg = OutgoingMessage {
+            from: None,
+            to: vec![EmailAddress::address_only("bob@example.com").unwrap()],
+            cc: vec![],
+            bcc: vec![],
+            subject: "带附件邮件".to_owned(),
+            text_body: Some("请查收附件".to_owned()),
+            html_body: None,
+            in_reply_to: None,
+            references: vec![],
+            attachments: vec![AttachmentInput {
+                path: tmp_path.clone(),
+                upload_id: None,
+                filename: Some("发票-2026.txt".to_owned()),
+                content_type: Some("text/plain".to_owned()),
+            }],
+            save_to: None,
+        };
+        let raw = build_raw_draft(&from, &msg).unwrap();
+        let _ = fs::remove_file(&tmp_path);
+
+        let folder = FolderPath::new("INBOX").unwrap();
+        let uid = MessageUid::new(99).unwrap();
+
+        let extracted = extract_attachment_from_raw(&folder, uid, "1", &raw).unwrap();
+        assert_eq!(extracted.meta.part_id, "1");
+        assert_eq!(extracted.meta.filename, "发票-2026.txt");
+        assert_eq!(extracted.meta.content_type, "text/plain");
+        assert_eq!(
+            extracted.meta.size_bytes,
+            u64::try_from(payload.len()).unwrap()
+        );
+        assert_eq!(extracted.bytes, payload);
+
+        let err = extract_attachment_from_raw(&folder, uid, "2", &raw).unwrap_err();
+        assert!(matches!(
+            err,
+            mail_core::MailError::InvalidInput {
+                field: "part_id",
+                ..
+            }
+        ));
     }
 }

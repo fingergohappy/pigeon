@@ -2,8 +2,8 @@
 
 use async_imap::types::Flag;
 use mail_core::{
-    AttachmentMeta, EmailAddress, FolderPath, MailError, MessageDetail, MessageFlag, MessageId,
-    MessageSummary, MessageUid,
+    AttachmentData, AttachmentMeta, EmailAddress, FolderPath, MailError, MessageDetail,
+    MessageFlag, MessageId, MessageSummary, MessageUid,
 };
 use mail_parser::{AddressList, MessageParser, TextList};
 use time::OffsetDateTime;
@@ -102,6 +102,52 @@ pub fn parse_raw_message(
         text_body,
         html_body,
         attachments,
+    })
+}
+
+/// 按 `part_id`（1-based 序号，与 [`parse_raw_message`] 一致）从原始 RFC 5322 报文中提取单个附件。
+pub fn extract_attachment_from_raw(
+    folder: &FolderPath,
+    uid: MessageUid,
+    part_id: &str,
+    raw: &[u8],
+) -> Result<AttachmentData, MailError> {
+    let parsed = MessageParser::default()
+        .parse(raw)
+        .ok_or_else(|| MailError::ProtocolError {
+            protocol: "imap",
+            reason: format!("failed to parse MIME message uid={uid} in `{folder}`"),
+        })?;
+
+    for (idx, part) in parsed.attachments().enumerate() {
+        let current_id = format!("{}", idx + 1);
+        if current_id != part_id {
+            continue;
+        }
+        let filename = part.attachment_name().unwrap_or("attachment").to_owned();
+        let content_type = part.content_type().map_or_else(
+            || "application/octet-stream".to_owned(),
+            |ct| match ct.subtype() {
+                Some(sub) => format!("{}/{}", ct.ctype(), sub),
+                None => ct.ctype().to_owned(),
+            },
+        );
+        let bytes = part.decoded().into_owned();
+        let size_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        return Ok(AttachmentData {
+            meta: AttachmentMeta {
+                filename,
+                content_type,
+                size_bytes,
+                part_id: current_id,
+            },
+            bytes,
+        });
+    }
+
+    Err(MailError::InvalidInput {
+        field: "part_id",
+        reason: format!("attachment part `{part_id}` not found in uid={uid} of `{folder}`"),
     })
 }
 

@@ -134,11 +134,24 @@ pub struct AttachmentMeta {
     pub part_id: String,
 }
 
+/// 已接收邮件的附件完整内容（仅按需懒加载返回，不落盘缓存到 SQLite）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentData {
+    /// 附件元信息。
+    pub meta: AttachmentMeta,
+    /// 解码后的原始字节流。
+    pub bytes: Vec<u8>,
+}
+
 /// 外发邮件 / 草稿的附件输入描述。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachmentInput {
-    /// 本地文件路径。
+    /// 本地文件路径（CLI Unix Socket 模式直接传入；HTTP 上传模式由 Daemon 解析 `upload_id` 填充）。
+    #[serde(default)]
     pub path: PathBuf,
+    /// Daemon 临时上传标识（WebUI / 远程 HTTP CLI 上传返回，发送完成后由 Daemon 自动删除）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_id: Option<String>,
     /// 可选覆盖文件名。
     pub filename: Option<String>,
     /// 可选显式 MIME 类型。

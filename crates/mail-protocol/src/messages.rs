@@ -1,5 +1,7 @@
 //! CLI ↔ Daemon 编译期共享的强类型请求与响应消息。
 
+use std::path::PathBuf;
+
 use mail_core::{
     AccountId, AccountSummary, EmailAddress, Folder, FolderPath, IdempotencyKey, MessageDetail,
     MessageSummary, MessageUid, OutboxId, OutboxStatus, OutgoingMessage, ProtocolKind,
@@ -113,6 +115,19 @@ pub enum Request {
         folder: FolderPath,
         /// 邮件 UID。
         uid: MessageUid,
+    },
+    /// 按需懒加载附件并保存到本地路径（仅限本机 Unix Socket CLI 使用；HTTP 端请走 `GET /api/attachments`）。
+    SaveAttachment {
+        /// 目标账号。
+        account: AccountId,
+        /// 所在目录。
+        folder: FolderPath,
+        /// 邮件 UID。
+        uid: MessageUid,
+        /// 附件分片编号（`part_id`）。
+        part_id: String,
+        /// 本地目标文件或目录路径。
+        dest_path: PathBuf,
     },
     /// 原位写入标准草稿（带 `\Draft \Seen` 标记）。
     SaveDraft {
@@ -271,6 +286,17 @@ pub enum Response {
     Messages(Vec<MessageSummary>),
     /// 单封邮件详情。
     Message(Box<MessageDetail>),
+    /// 附件已按需拉取并保存到本机路径。
+    AttachmentSaved {
+        /// 实际保存路径。
+        path: PathBuf,
+        /// 附件文件名。
+        filename: String,
+        /// MIME Content-Type。
+        content_type: String,
+        /// 字节大小。
+        size_bytes: u64,
+    },
     /// 草稿已保存。
     DraftSaved {
         /// 实际写入的目录。

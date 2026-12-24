@@ -12,8 +12,8 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use mail_core::{
-    AccountId, Folder, FolderPath, IdleWakeup, MailBackend, MailError, MessageDetail,
-    MessageSummary, MessageUid, OutgoingMessage, SpecialUse,
+    AccountId, AttachmentData, Folder, FolderPath, IdleWakeup, MailBackend, MailError,
+    MessageDetail, MessageSummary, MessageUid, OutgoingMessage, SpecialUse,
 };
 use mail_protocol::{AccountConnectionState, AccountRuntimeStatus, Event};
 use mail_store::AsyncMailStore;
@@ -77,6 +77,12 @@ enum ActorCommand {
         folder: FolderPath,
         uid: MessageUid,
         reply: oneshot::Sender<Result<MessageDetail, MailError>>,
+    },
+    FetchAttachment {
+        folder: FolderPath,
+        uid: MessageUid,
+        part_id: String,
+        reply: oneshot::Sender<Result<AttachmentData, MailError>>,
     },
     SaveDraft {
         folder: Option<FolderPath>,
@@ -165,6 +171,24 @@ impl AccountHandle {
         let (reply, rx) = oneshot::channel();
         self.send_cmd(ActorCommand::ReadMessage { folder, uid, reply })
             .await?;
+        self.recv_reply(rx).await
+    }
+
+    /// 请求远端按需懒加载单个附件（不写入本地 SQLite 缓存）。
+    pub async fn fetch_attachment(
+        &self,
+        folder: FolderPath,
+        uid: MessageUid,
+        part_id: String,
+    ) -> Result<AttachmentData, MailError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(ActorCommand::FetchAttachment {
+            folder,
+            uid,
+            part_id,
+            reply,
+        })
+        .await?;
         self.recv_reply(rx).await
     }
 
@@ -939,6 +963,18 @@ async fn execute_command<B: MailBackend>(
             {
                 warn!(account = %account_id, uid = %uid, error = %err, "failed to update local message flags");
             }
+            let err = res.as_ref().err().map(ToString::to_string);
+            let _ = reply.send(res);
+            err
+        }
+        ActorCommand::FetchAttachment {
+            folder,
+            uid,
+            part_id,
+            reply,
+        } => {
+            // 附件严格懒加载，直接回传原始字节，不写入 SQLite。
+            let res = backend.fetch_attachment(&folder, uid, &part_id).await;
             let err = res.as_ref().err().map(ToString::to_string);
             let _ = reply.send(res);
             err

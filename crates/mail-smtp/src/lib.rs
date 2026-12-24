@@ -110,6 +110,7 @@ mod tests {
             references: vec![MessageId::new("<root@example.com>").unwrap()],
             attachments: vec![AttachmentInput {
                 path: att_path.clone(),
+                upload_id: None,
                 filename: Some("demo.txt".to_owned()),
                 content_type: Some("text/plain".to_owned()),
             }],

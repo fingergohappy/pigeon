@@ -7,7 +7,8 @@ use std::time::Duration;
 use crate::error::MailError;
 use crate::ids::{AccountId, FolderPath, MessageUid, SecretValue};
 use crate::model::{
-    Folder, IdleWakeup, MessageDetail, MessageSummary, OutgoingMessage, SyncCursor, SyncReport,
+    AttachmentData, Folder, IdleWakeup, MessageDetail, MessageSummary, OutgoingMessage, SyncCursor,
+    SyncReport,
 };
 
 /// 邮件协议后端统一异步抽象（IMAP / JMAP / Gmail API / Microsoft Graph）。
@@ -148,6 +149,20 @@ pub trait MailBackend: Send {
         _uid: MessageUid,
     ) -> impl Future<Output = Result<(), MailError>> + Send {
         std::future::ready(Ok(()))
+    }
+
+    /// 按需懒加载单封邮件的指定附件（不写入 SQLite 缓存）。
+    ///
+    /// 默认返回不支持错误，供尚未实现附件流式拉取的后端继承。
+    fn fetch_attachment(
+        &mut self,
+        _folder: &FolderPath,
+        _uid: MessageUid,
+        _part_id: &str,
+    ) -> impl Future<Output = Result<AttachmentData, MailError>> + Send {
+        std::future::ready(Err(MailError::Internal(
+            "attachment download is not supported by this backend".to_owned(),
+        )))
     }
 }
 

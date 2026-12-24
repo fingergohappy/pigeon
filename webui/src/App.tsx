@@ -32,6 +32,8 @@ import {
 } from 'lucide-react';
 import {
   bootstrapProfileFromHash,
+  deleteUploadedAttachment,
+  downloadAttachmentBlob,
   loadActiveProfileId,
   loadProfiles,
   PigeonApiError,
@@ -39,6 +41,7 @@ import {
   saveActiveProfileId,
   saveProfiles,
   subscribeEvents,
+  uploadAttachment,
   type SseState,
   type SseSubscription,
 } from './api';
@@ -60,6 +63,7 @@ import {
   isFlagged,
   isSeen,
   type AccountSummary,
+  type AttachmentMeta,
   type DaemonStatus,
   type EventEnvelope,
   type Folder,
@@ -68,6 +72,7 @@ import {
   type MessageSummary,
   type OutboxItem,
   type ServerProfile,
+  type UploadedAttachment,
 } from './types';
 import {
   applyTheme,
@@ -1074,9 +1079,86 @@ export default function App() {
     html_body: null,
     in_reply_to: payload.inReplyTo,
     references: payload.references,
-    attachments: [],
+    attachments: payload.attachments.map((att) => ({
+      path: '',
+      upload_id: att.upload_id,
+      filename: att.filename,
+      content_type: att.content_type,
+    })),
     save_to: null,
   });
+
+  const handleDownloadAttachment = async (
+    accountId: string,
+    folder: string,
+    uid: number,
+    att: AttachmentMeta,
+    mode: 'download' | 'preview',
+  ): Promise<void> => {
+    try {
+      const { blob, filename } = await downloadAttachmentBlob(activeProfile, {
+        account: accountId,
+        folder,
+        uid,
+        partId: att.part_id,
+        fallbackFilename: att.filename,
+        inline: mode === 'preview',
+      });
+      const blobUrl = URL.createObjectURL(blob);
+      if (mode === 'preview') {
+        const win = window.open(blobUrl, '_blank', 'noopener,noreferrer');
+        if (!win) {
+          showToast('预览窗口被浏览器拦截，已改为直接下载');
+          const a = document.createElement('a');
+          a.href = blobUrl;
+          a.download = filename;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          window.setTimeout(() => URL.revokeObjectURL(blobUrl), 10_000);
+        } else {
+          window.setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+        }
+      } else {
+        const a = document.createElement('a');
+        a.href = blobUrl;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        window.setTimeout(() => URL.revokeObjectURL(blobUrl), 10_000);
+      }
+    } catch (err) {
+      showToast(`附件${mode === 'preview' ? '预览' : '下载'}失败：${(err as Error).message}`);
+    }
+  };
+
+  const handleUploadAttachment = async (file: File): Promise<UploadedAttachment> => {
+    return uploadAttachment(activeProfile, file);
+  };
+
+  const handleDeleteUploadedAttachment = async (uploadId: string): Promise<void> => {
+    await deleteUploadedAttachment(activeProfile, uploadId);
+  };
+
+  const handleStageDraftAttachment = async (
+    accountId: string,
+    folder: string,
+    uid: number,
+    att: AttachmentMeta,
+  ): Promise<UploadedAttachment> => {
+    const { blob, filename, contentType } = await downloadAttachmentBlob(activeProfile, {
+      account: accountId,
+      folder,
+      uid,
+      partId: att.part_id,
+      fallbackFilename: att.filename,
+    });
+    const file = new File([blob], filename || att.filename, {
+      type: contentType || att.content_type || 'application/octet-stream',
+    });
+    return uploadAttachment(activeProfile, file);
+  };
 
   const handleSaveDraft = async (
     accountId: string,
@@ -2233,6 +2315,7 @@ export default function App() {
                 setComposeOpen(true);
               }}
               onMove={handleMove}
+              onDownloadAttachment={handleDownloadAttachment}
             />
           )}
         </main>
@@ -2305,6 +2388,9 @@ export default function App() {
           onSaveDraft={handleSaveDraft}
           onDeleteDraft={handleDeleteDraft}
           onSend={handleSend}
+          onUploadAttachment={handleUploadAttachment}
+          onDeleteUploadedAttachment={handleDeleteUploadedAttachment}
+          onStageDraftAttachment={handleStageDraftAttachment}
           onClose={() => setComposeOpen(false)}
         />
       )}

@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { FileEdit, Send, Trash2, X } from 'lucide-react';
-import type { AccountSummary, MessageDetail } from '../types';
+import { FileEdit, Loader2, Paperclip, Send, Trash2, X } from 'lucide-react';
+import { MAX_ATTACHMENT_BYTES } from '../api';
+import {
+  formatBytes,
+  type AccountSummary,
+  type AttachmentMeta,
+  type MessageDetail,
+  type UploadedAttachment,
+} from '../types';
 import { getAccountLabel } from '../ui';
 import { ModalDialog } from './ModalDialog';
 
@@ -32,6 +39,14 @@ interface Props {
     accountId: string,
     payload: DraftPayload & { idempotencyKey: string },
   ) => Promise<void>;
+  onUploadAttachment: (file: File) => Promise<UploadedAttachment>;
+  onDeleteUploadedAttachment: (uploadId: string) => Promise<void>;
+  onStageDraftAttachment?: (
+    accountId: string,
+    folder: string,
+    uid: number,
+    att: AttachmentMeta,
+  ) => Promise<UploadedAttachment>;
   onClose: () => void;
 }
 
@@ -42,6 +57,7 @@ export interface DraftPayload {
   textBody: string;
   inReplyTo: string | null;
   references: string[];
+  attachments: UploadedAttachment[];
 }
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -60,8 +76,16 @@ function makeFingerprint(
   cc: string,
   subject: string,
   textBody: string,
+  attachments: UploadedAttachment[],
 ): string {
-  return JSON.stringify([accountId, to.trim(), cc.trim(), subject.trim(), textBody]);
+  return JSON.stringify([
+    accountId,
+    to.trim(),
+    cc.trim(),
+    subject.trim(),
+    textBody,
+    attachments.map((a) => a.upload_id),
+  ]);
 }
 
 function formatHHMM(date: Date): string {
@@ -80,6 +104,9 @@ export function ComposeModal({
   onSaveDraft,
   onDeleteDraft,
   onSend,
+  onUploadAttachment,
+  onDeleteUploadedAttachment,
+  onStageDraftAttachment,
   onClose,
 }: Props) {
   const titleId = useId();
@@ -141,10 +168,23 @@ export function ComposeModal({
   const [cc, setCc] = useState(initialCc);
   const [subject, setSubject] = useState(initialSubject);
   const [textBody, setTextBody] = useState(initialBody);
+  const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
+  const [uploadingCount, setUploadingCount] = useState(0);
+  const [stagingDraftAttachments, setStagingDraftAttachments] = useState(
+    Boolean(editDraft && editDraft.attachments.length > 0 && onStageDraftAttachment),
+  );
+  const [dragOver, setDragOver] = useState(false);
   const [busy, setBusy] = useState<'draft' | 'send' | 'discard' | null>(null);
   const [autoSaveStatus, setAutoSaveStatus] = useState<string | null>(null);
   const [hasDraft, setHasDraft] = useState(Boolean(editDraft));
   const [error, setError] = useState<string | null>(null);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const uploadedIdsRef = useRef<Set<string>>(new Set());
+  const sentRef = useRef(false);
+  const stagedDraftRef = useRef(false);
+  const deleteUploadedRef = useRef(onDeleteUploadedAttachment);
+  deleteUploadedRef.current = onDeleteUploadedAttachment;
 
   const draftRef = useRef<{ accountId: string; folder: string; uid: number } | null>(
     editDraft
@@ -156,7 +196,7 @@ export function ComposeModal({
       : null,
   );
   const lastSavedFingerprintRef = useRef<string>(
-    makeFingerprint(initialAccountId, initialTo, initialCc, initialSubject, initialBody),
+    makeFingerprint(initialAccountId, initialTo, initialCc, initialSubject, initialBody, []),
   );
   const inFlightSaveRef = useRef<Promise<void> | null>(null);
   const mountedRef = useRef(true);
@@ -165,12 +205,117 @@ export function ComposeModal({
   refsRef.current = refs;
   inReplyToRef.current = inReplyTo;
 
+  const cleanupTempUploads = useCallback(() => {
+    if (sentRef.current || uploadedIdsRef.current.size === 0) return;
+    const ids = Array.from(uploadedIdsRef.current);
+    uploadedIdsRef.current.clear();
+    for (const id of ids) {
+      void deleteUploadedRef.current(id).catch(() => {
+        // 清理失败交由 Daemon 孤儿定时任务兜底
+      });
+    }
+  }, []);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      cleanupTempUploads();
     };
-  }, []);
+  }, [cleanupTempUploads]);
+
+  // 编辑已有草稿时按需把原草稿附件暂存为可复用的临时上传，避免保存/发信丢失附件。
+  useEffect(() => {
+    if (!editDraft || editDraft.attachments.length === 0 || !onStageDraftAttachment) return;
+    if (stagedDraftRef.current) return;
+    stagedDraftRef.current = true;
+    setStagingDraftAttachments(true);
+    void (async () => {
+      const staged: UploadedAttachment[] = [];
+      for (const att of editDraft.attachments) {
+        try {
+          const item = await onStageDraftAttachment(
+            initialAccountId,
+            editDraft.summary.folder,
+            editDraft.summary.uid,
+            att,
+          );
+          if (!mountedRef.current) {
+            void deleteUploadedRef.current(item.upload_id).catch(() => {});
+            continue;
+          }
+          uploadedIdsRef.current.add(item.upload_id);
+          staged.push(item);
+        } catch (err) {
+          if (mountedRef.current) {
+            setError(`加载草稿附件「${att.filename}」失败：${(err as Error).message}`);
+          }
+        }
+      }
+      if (mountedRef.current) {
+        setAttachments(staged);
+        lastSavedFingerprintRef.current = makeFingerprint(
+          initialAccountId,
+          initialTo,
+          initialCc,
+          initialSubject,
+          initialBody,
+          staged,
+        );
+        setStagingDraftAttachments(false);
+      }
+    })();
+  }, [
+    editDraft,
+    initialAccountId,
+    initialBody,
+    initialCc,
+    initialSubject,
+    initialTo,
+    onStageDraftAttachment,
+  ]);
+
+  const handleFilesSelected = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList);
+    if (files.length === 0) return;
+    setError(null);
+    for (const file of files) {
+      if (file.size === 0) {
+        setError(`附件「${file.name}」是空文件`);
+        continue;
+      }
+      if (file.size > MAX_ATTACHMENT_BYTES) {
+        setError(`附件「${file.name}」超过 25 MB 上限`);
+        continue;
+      }
+      setUploadingCount((c) => c + 1);
+      try {
+        const uploaded = await onUploadAttachment(file);
+        if (!mountedRef.current) {
+          void deleteUploadedRef.current(uploaded.upload_id).catch(() => {});
+          continue;
+        }
+        uploadedIdsRef.current.add(uploaded.upload_id);
+        setAttachments((prev) => [...prev, uploaded]);
+      } catch (err) {
+        if (mountedRef.current) {
+          setError((err as Error).message);
+        }
+      } finally {
+        if (mountedRef.current) {
+          setUploadingCount((c) => Math.max(0, c - 1));
+        }
+      }
+    }
+  };
+
+  const handleRemoveAttachment = (uploadId: string) => {
+    setAttachments((prev) => prev.filter((a) => a.upload_id !== uploadId));
+    uploadedIdsRef.current.delete(uploadId);
+    void deleteUploadedRef.current(uploadId).catch(() => {
+      // 清理失败交由 Daemon 孤儿定时任务兜底
+    });
+  };
 
   const buildDraftPayload = useCallback(
     (
@@ -179,6 +324,7 @@ export function ComposeModal({
       curCc: string,
       curSubject: string,
       curBody: string,
+      curAttachments: UploadedAttachment[],
       autoSave: boolean,
     ): DraftPayload | null => {
       if (!curAccount) {
@@ -213,9 +359,10 @@ export function ComposeModal({
         toList.length > 0 ||
         ccList.length > 0 ||
         trimmedSubject.length > 0 ||
-        curBody.trim().length > 0;
+        curBody.trim().length > 0 ||
+        curAttachments.length > 0;
       if (!hasContent) {
-        if (!autoSave) setError('请至少填写收件人、主题或正文后再存草稿');
+        if (!autoSave) setError('请至少填写收件人、主题、正文或添加附件后再存草稿');
         return null;
       }
 
@@ -226,6 +373,7 @@ export function ComposeModal({
         textBody: curBody,
         inReplyTo: inReplyToRef.current,
         references: refsRef.current,
+        attachments: curAttachments,
       };
     },
     [],
@@ -263,6 +411,7 @@ export function ComposeModal({
       textBody,
       inReplyTo: inReplyToRef.current,
       references: refsRef.current,
+      attachments,
     };
   };
 
@@ -273,18 +422,34 @@ export function ComposeModal({
       curCc: string,
       curSubject: string,
       curBody: string,
+      curAttachments: UploadedAttachment[],
       silent: boolean,
     ): Promise<boolean> => {
       if (inFlightSaveRef.current) {
         await inFlightSaveRef.current;
       }
 
-      const fingerprint = makeFingerprint(curAccount, curTo, curCc, curSubject, curBody);
+      const fingerprint = makeFingerprint(
+        curAccount,
+        curTo,
+        curCc,
+        curSubject,
+        curBody,
+        curAttachments,
+      );
       if (fingerprint === lastSavedFingerprintRef.current && draftRef.current) {
         return true;
       }
 
-      const payload = buildDraftPayload(curAccount, curTo, curCc, curSubject, curBody, silent);
+      const payload = buildDraftPayload(
+        curAccount,
+        curTo,
+        curCc,
+        curSubject,
+        curBody,
+        curAttachments,
+        silent,
+      );
       if (!payload) return false;
 
       const prevDraft = draftRef.current;
@@ -343,18 +508,43 @@ export function ComposeModal({
 
   // 防抖自动保存（停止输入 2.5s 后静默替换远端草稿）
   useEffect(() => {
-    if (busy !== null) return;
-    const fingerprint = makeFingerprint(accountId, to, cc, subject, textBody);
+    if (busy !== null || uploadingCount > 0 || stagingDraftAttachments) return;
+    const fingerprint = makeFingerprint(accountId, to, cc, subject, textBody, attachments);
     if (fingerprint === lastSavedFingerprintRef.current) return;
 
-    const previewPayload = buildDraftPayload(accountId, to, cc, subject, textBody, true);
+    const previewPayload = buildDraftPayload(
+      accountId,
+      to,
+      cc,
+      subject,
+      textBody,
+      attachments,
+      true,
+    );
     if (!previewPayload) return;
 
     const timer = window.setTimeout(() => {
-      void persistDraft(accountId, to, cc, subject, textBody, true);
+      void persistDraft(accountId, to, cc, subject, textBody, attachments, true);
     }, AUTO_SAVE_DELAY_MS);
     return () => window.clearTimeout(timer);
-  }, [accountId, to, cc, subject, textBody, busy, buildDraftPayload, persistDraft]);
+  }, [
+    accountId,
+    to,
+    cc,
+    subject,
+    textBody,
+    attachments,
+    uploadingCount,
+    stagingDraftAttachments,
+    busy,
+    buildDraftPayload,
+    persistDraft,
+  ]);
+
+  const handleClose = () => {
+    cleanupTempUploads();
+    onClose();
+  };
 
   const handleDraft = async () => {
     setBusy('draft');
@@ -363,13 +553,13 @@ export function ComposeModal({
       if (inFlightSaveRef.current) {
         await inFlightSaveRef.current;
       }
-      const fingerprint = makeFingerprint(accountId, to, cc, subject, textBody);
+      const fingerprint = makeFingerprint(accountId, to, cc, subject, textBody, attachments);
       if (fingerprint === lastSavedFingerprintRef.current && draftRef.current) {
-        onClose();
+        handleClose();
         return;
       }
-      const ok = await persistDraft(accountId, to, cc, subject, textBody, false);
-      if (ok) onClose();
+      const ok = await persistDraft(accountId, to, cc, subject, textBody, attachments, false);
+      if (ok) handleClose();
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -390,7 +580,7 @@ export function ComposeModal({
         draftRef.current = null;
         setHasDraft(false);
       }
-      onClose();
+      handleClose();
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -412,6 +602,9 @@ export function ComposeModal({
           ? `webui-${crypto.randomUUID()}`
           : `webui-${Date.now()}-${Math.random().toString(16).slice(2)}`;
       await onSend(accountId, { ...payload, idempotencyKey });
+      // 标记为已入队发信：临时上传文件交由 Daemon OutboxWorker 在发信完成后自动删除。
+      sentRef.current = true;
+      uploadedIdsRef.current.clear();
       const cur = draftRef.current;
       if (cur && onDeleteDraft) {
         try {
@@ -433,9 +626,11 @@ export function ComposeModal({
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
       if (e.nativeEvent.isComposing || e.keyCode === 229) return;
       e.preventDefault();
-      if (busy === null) void handleSend();
+      if (busy === null && uploadingCount === 0 && !stagingDraftAttachments) void handleSend();
     }
   };
+
+  const actionsDisabled = busy !== null || uploadingCount > 0 || stagingDraftAttachments;
 
   const title = editDraft
     ? '编辑草稿'
@@ -446,7 +641,7 @@ export function ComposeModal({
         : '新建邮件';
 
   return (
-    <ModalDialog open onClose={onClose} labelledBy={titleId} maxWidthClass="max-w-2xl">
+    <ModalDialog open onClose={handleClose} labelledBy={titleId} maxWidthClass="max-w-2xl">
       <div className="flex max-h-[88vh] flex-col">
         <div className="flex items-center justify-between border-b border-[var(--border)] px-6 py-3.5">
           <div className="flex min-w-0 items-center gap-2">
@@ -470,7 +665,7 @@ export function ComposeModal({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleClose}
             aria-label="关闭写信窗口"
             className="rounded-lg p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
@@ -551,7 +746,25 @@ export function ComposeModal({
             />
           </div>
 
-          <div className="pt-3">
+          <div
+            className={`pt-3 transition ${
+              dragOver
+                ? 'rounded-lg bg-[var(--accent-soft)] ring-1 ring-dashed ring-[var(--accent)]'
+                : ''
+            }`}
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragOver(true);
+            }}
+            onDragLeave={() => setDragOver(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragOver(false);
+              if (e.dataTransfer.files?.length) {
+                void handleFilesSelected(e.dataTransfer.files);
+              }
+            }}
+          >
             <label htmlFor={bodyId} className="sr-only">
               邮件正文
             </label>
@@ -561,10 +774,47 @@ export function ComposeModal({
               value={textBody}
               onChange={(e) => setTextBody(e.target.value)}
               onKeyDown={handleBodyKeyDown}
-              placeholder="输入邮件正文…"
+              placeholder="输入邮件正文…（支持拖入文件作为附件，单文件 ≤ 25 MB）"
               className="compose-textarea pretty-text resize-none bg-transparent text-[14px] leading-[1.7] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
             />
           </div>
+
+          {(attachments.length > 0 || uploadingCount > 0 || stagingDraftAttachments) && (
+            <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-[var(--border)] pt-3">
+              {attachments.map((att) => (
+                <span
+                  key={att.upload_id}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] pl-2.5 pr-1.5 py-1 text-xs text-[var(--text-primary)]"
+                >
+                  <Paperclip className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                  <span className="max-w-[180px] truncate font-medium">{att.filename}</span>
+                  <span className="tabular-nums text-[var(--text-muted)]">
+                    {formatBytes(att.size_bytes)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleRemoveAttachment(att.upload_id)}
+                    aria-label={`移除附件 ${att.filename}`}
+                    className="rounded p-0.5 text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--danger)]"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </span>
+              ))}
+              {uploadingCount > 0 && (
+                <span className="inline-flex items-center gap-1.5 rounded-lg border border-dashed border-[var(--border)] px-2.5 py-1 text-xs text-[var(--text-muted)]">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+                  正在上传 {uploadingCount} 个附件…
+                </span>
+              )}
+              {stagingDraftAttachments && (
+                <span className="inline-flex items-center gap-1.5 text-xs text-[var(--text-muted)]">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+                  正在加载草稿附件…
+                </span>
+              )}
+            </div>
+          )}
 
           {error && (
             <div
@@ -577,7 +827,29 @@ export function ComposeModal({
         </div>
 
         <div className="flex items-center justify-between gap-3 border-t border-[var(--border)] bg-[var(--bg-rail)] px-6 py-3">
-          <div className="flex min-w-0 items-center gap-2.5">
+          <div className="flex min-w-0 items-center gap-2">
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                if (e.target.files?.length) {
+                  void handleFilesSelected(e.target.files);
+                }
+                e.target.value = '';
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={busy !== null}
+              title="添加附件（发送完成后服务端自动删除临时文件）"
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-50"
+            >
+              <Paperclip className="h-3.5 w-3.5" />
+              添加附件
+            </button>
             {hasDraft && onDeleteDraft && (
               <button
                 type="button"
@@ -592,14 +864,14 @@ export function ComposeModal({
             <span className="hidden truncate text-[11px] text-[var(--text-muted)] sm:inline">
               <kbd className="kbd mr-1">⌘</kbd>
               <kbd className="kbd mr-1.5">↵</kbd>
-              发送 · 自动保存草稿
+              发送 · 发完自动删临时附件
             </span>
           </div>
           <div className="flex shrink-0 items-center gap-2">
             <button
               type="button"
               onClick={handleDraft}
-              disabled={busy !== null}
+              disabled={actionsDisabled}
               className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-canvas)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-50"
             >
               <FileEdit className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
@@ -608,7 +880,7 @@ export function ComposeModal({
             <button
               type="button"
               onClick={handleSend}
-              disabled={busy !== null}
+              disabled={actionsDisabled}
               className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-4 py-2 text-xs font-medium text-white shadow-xs transition hover:bg-[var(--accent-hover)] disabled:opacity-50"
             >
               <Send className="h-3.5 w-3.5" />

@@ -1,4 +1,12 @@
-import type { EventEnvelope, ResponseEnvelope, RpcError, ServerProfile } from './types';
+import type {
+  EventEnvelope,
+  ResponseEnvelope,
+  RpcError,
+  ServerProfile,
+  UploadedAttachment,
+} from './types';
+
+export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 
 const PROFILES_KEY = 'pigeon_webui_profiles_v1';
 const ACTIVE_KEY = 'pigeon_webui_active_profile_v1';
@@ -158,6 +166,132 @@ export async function rpcCall<T>(
     throw new PigeonApiError(env.result.error);
   }
   return env.result.data.payload as T;
+}
+
+function parseFilenameFromDisposition(header: string | null): string | null {
+  if (!header) return null;
+  const starMatch = header.match(/filename\*=UTF-8''([^;]+)/i);
+  if (starMatch?.[1]) {
+    try {
+      return decodeURIComponent(starMatch[1].trim().replace(/^"|"$/g, ''));
+    } catch {
+      // 忽略异常编码，继续回退 filename=
+    }
+  }
+  const plainMatch = header.match(/filename="([^"]+)"|filename=([^;\s]+)/i);
+  return (plainMatch?.[1] || plainMatch?.[2] || null)?.trim() || null;
+}
+
+async function parseHttpError(resp: Response, fallbackPrefix: string): Promise<Error> {
+  try {
+    const env = (await resp.json()) as ResponseEnvelope;
+    if (env.result?.status === 'err') {
+      return new PigeonApiError(env.result.error);
+    }
+  } catch {
+    // 非 JSON 错误体
+  }
+  return new Error(`${fallbackPrefix} (HTTP ${resp.status})`);
+}
+
+/**
+ * 按需懒加载邮件附件（携带 Bearer Token，不在 URL 中暴露密钥）。
+ */
+export async function downloadAttachmentBlob(
+  profile: ServerProfile,
+  params: {
+    account: string;
+    folder: string;
+    uid: number;
+    partId: string;
+    fallbackFilename?: string;
+    inline?: boolean;
+  },
+): Promise<{ blob: Blob; filename: string; contentType: string }> {
+  const baseUrl = normalizeBaseUrl(profile.url);
+  const token = normalizeToken(profile.token);
+  const qs = new URLSearchParams({
+    account: params.account,
+    folder: params.folder,
+    uid: String(params.uid),
+    part_id: params.partId,
+  });
+  if (params.inline) qs.set('inline', '1');
+
+  const headers: Record<string, string> = {};
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  const resp = await fetch(`${baseUrl}/api/attachments?${qs.toString()}`, {
+    method: 'GET',
+    headers,
+  });
+  if (!resp.ok) {
+    throw await parseHttpError(resp, '附件拉取失败');
+  }
+  const blob = await resp.blob();
+  const filename =
+    parseFilenameFromDisposition(resp.headers.get('Content-Disposition')) ||
+    params.fallbackFilename ||
+    'attachment';
+  const contentType =
+    resp.headers.get('Content-Type')?.split(';')[0]?.trim() ||
+    blob.type ||
+    'application/octet-stream';
+  return { blob, filename, contentType };
+}
+
+/**
+ * 流式上传附件到 Daemon 临时存储（发信完成后由 Daemon 自动删除）。
+ */
+export async function uploadAttachment(
+  profile: ServerProfile,
+  file: File,
+): Promise<UploadedAttachment> {
+  if (file.size === 0) {
+    throw new Error(`附件「${file.name}」是空文件`);
+  }
+  if (file.size > MAX_ATTACHMENT_BYTES) {
+    throw new Error(`附件「${file.name}」超过 25 MB 上限`);
+  }
+  const baseUrl = normalizeBaseUrl(profile.url);
+  const token = normalizeToken(profile.token);
+  const qs = new URLSearchParams({ filename: file.name || 'attachment' });
+  const headers: Record<string, string> = {
+    'Content-Type': file.type || 'application/octet-stream',
+  };
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  const resp = await fetch(`${baseUrl}/api/attachments/upload?${qs.toString()}`, {
+    method: 'POST',
+    headers,
+    body: file,
+  });
+  if (!resp.ok) {
+    throw await parseHttpError(resp, '附件上传失败');
+  }
+  return (await resp.json()) as UploadedAttachment;
+}
+
+/**
+ * 主动删除未发送的临时上传附件（释放 Daemon 磁盘空间）。
+ */
+export async function deleteUploadedAttachment(
+  profile: ServerProfile,
+  uploadId: string,
+): Promise<void> {
+  const baseUrl = normalizeBaseUrl(profile.url);
+  const token = normalizeToken(profile.token);
+  const qs = new URLSearchParams({ upload_id: uploadId });
+  const headers: Record<string, string> = {};
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  const resp = await fetch(`${baseUrl}/api/attachments/upload?${qs.toString()}`, {
+    method: 'DELETE',
+    headers,
+  });
+  if (!resp.ok) {
+    throw await parseHttpError(resp, '删除临时附件失败');
+  }
 }
 
 export type SseState = 'connecting' | 'open' | 'closed';

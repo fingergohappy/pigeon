@@ -9,6 +9,7 @@ mod http_server;
 pub mod outbox_worker;
 pub mod secret_store;
 pub mod server;
+pub(crate) mod uploads;
 
 pub use accounts_config::{
     AccountConfig, ImapAccountConfig, JmapAccountConfig, PigeonConfig, SecretSourceConfig,
@@ -2712,5 +2713,396 @@ var = "PW"
 
         handle.shutdown();
         handle.wait().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_lines, clippy::type_complexity)]
+mod attachment_tests {
+    use std::collections::HashSet;
+    use std::fs;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use mail_core::{
+        AccountId, AccountSummary, AttachmentData, AttachmentMeta, EmailAddress, Folder,
+        FolderPath, IdleWakeup, MailBackend, MailError, MailSender, MessageDetail, MessageSummary,
+        MessageUid, OutgoingMessage, ProtocolKind, SecretValue, SyncCursor, SyncReport,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    use super::*;
+    use crate::uploads::UploadStore;
+
+    struct AttachmentTestBackend {
+        payload: Vec<u8>,
+    }
+
+    #[allow(clippy::unused_async_trait_impl)]
+    impl MailBackend for AttachmentTestBackend {
+        async fn list_folders(&mut self) -> Result<Vec<Folder>, MailError> {
+            Ok(vec![])
+        }
+        async fn fetch_summaries(
+            &mut self,
+            _folder: &FolderPath,
+            _limit: u32,
+            _offset: u32,
+        ) -> Result<Vec<MessageSummary>, MailError> {
+            Ok(vec![])
+        }
+        async fn fetch_message(
+            &mut self,
+            folder: &FolderPath,
+            uid: MessageUid,
+        ) -> Result<MessageDetail, MailError> {
+            Err(MailError::MessageNotFound {
+                folder: folder.clone(),
+                uid,
+            })
+        }
+        async fn save_draft(
+            &mut self,
+            _folder: Option<&FolderPath>,
+            _message: &OutgoingMessage,
+        ) -> Result<(FolderPath, MessageUid), MailError> {
+            Ok((FolderPath::new("Drafts")?, MessageUid::new(1)?))
+        }
+        async fn move_message(
+            &mut self,
+            _from: &FolderPath,
+            _uid: MessageUid,
+            _to: &FolderPath,
+        ) -> Result<Option<MessageUid>, MailError> {
+            Ok(None)
+        }
+        async fn append_message(
+            &mut self,
+            folder: Option<&FolderPath>,
+            _raw_rfc5322: &[u8],
+        ) -> Result<(FolderPath, MessageUid), MailError> {
+            Ok((
+                folder.cloned().unwrap_or(FolderPath::new("Sent")?),
+                MessageUid::new(2)?,
+            ))
+        }
+        async fn sync_folder(
+            &mut self,
+            folder: &FolderPath,
+            _cursor: Option<&SyncCursor>,
+        ) -> Result<SyncReport, MailError> {
+            Ok(SyncReport {
+                folder: folder.clone(),
+                new_messages: vec![],
+                uid_validity_reset: false,
+                cursor: SyncCursor {
+                    folder: folder.clone(),
+                    uid_validity: mail_core::UidValidity::new(1)?,
+                    uid_next: MessageUid::new(1)?,
+                    highest_modseq: None,
+                },
+            })
+        }
+        async fn idle_once(
+            &mut self,
+            _folder: &FolderPath,
+            _timeout: Duration,
+        ) -> Result<IdleWakeup, MailError> {
+            Ok(IdleWakeup::Timeout)
+        }
+        async fn noop(&mut self) -> Result<(), MailError> {
+            Ok(())
+        }
+        async fn search_messages(
+            &mut self,
+            _folder: &FolderPath,
+            _query: &str,
+            _limit: u32,
+        ) -> Result<Vec<MessageSummary>, MailError> {
+            Ok(vec![])
+        }
+        async fn fetch_attachment(
+            &mut self,
+            _folder: &FolderPath,
+            _uid: MessageUid,
+            part_id: &str,
+        ) -> Result<AttachmentData, MailError> {
+            if part_id != "1" {
+                return Err(MailError::InvalidInput {
+                    field: "part_id",
+                    reason: "not found".to_owned(),
+                });
+            }
+            Ok(AttachmentData {
+                meta: AttachmentMeta {
+                    filename: "报告-2026.pdf".to_owned(),
+                    content_type: "application/pdf".to_owned(),
+                    size_bytes: u64::try_from(self.payload.len()).unwrap(),
+                    part_id: part_id.to_owned(),
+                },
+                bytes: self.payload.clone(),
+            })
+        }
+    }
+
+    struct CapturingSender {
+        seen_bytes: Arc<Mutex<Vec<(std::path::PathBuf, Vec<u8>)>>>,
+    }
+
+    #[allow(clippy::unused_async_trait_impl)]
+    impl MailSender for CapturingSender {
+        async fn send(&self, message: &OutgoingMessage) -> Result<Vec<u8>, MailError> {
+            let mut captured = self.seen_bytes.lock().unwrap();
+            for att in &message.attachments {
+                let bytes =
+                    fs::read(&att.path).map_err(|err| MailError::Internal(err.to_string()))?;
+                captured.push((att.path.clone(), bytes));
+            }
+            Ok(b"From: me@example.com\r\nSubject: test\r\n\r\nok".to_vec())
+        }
+    }
+
+    async fn raw_http(addr: std::net::SocketAddr, req_bytes: &[u8]) -> (String, Vec<u8>) {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(req_bytes).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&resp[..split]).into_owned();
+        let body = resp[split + 4..].to_vec();
+        (head, body)
+    }
+
+    #[tokio::test]
+    async fn http_attachment_upload_send_auto_delete_and_lazy_download() {
+        let acc_id = AccountId::new("work").unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let sender_cap = Arc::clone(&captured);
+        let download_payload = b"%PDF-1.4 lazy bytes".to_vec();
+        let dl_clone = download_payload.clone();
+        let token = "test-att-token-123";
+
+        let cfg =
+            DaemonConfig::in_memory_http("127.0.0.1:0".to_owned(), Some(SecretValue::new(token)));
+        let acc_for_closure = acc_id.clone();
+        let handle =
+            start_with_actors_and_senders(cfg, move |store, event_bus, shutdown, tracker| {
+                let actor = spawn_account_actor(
+                    acc_for_closure.clone(),
+                    AttachmentTestBackend { payload: dl_clone },
+                    store.clone(),
+                    event_bus.clone(),
+                    shutdown.clone(),
+                    tracker,
+                );
+                let mut actors_map = std::collections::HashMap::new();
+                actors_map.insert(acc_for_closure.clone(), actor);
+                let mut senders_map = std::collections::HashMap::new();
+                senders_map.insert(
+                    acc_for_closure,
+                    AccountSenderEntry {
+                        sender: Arc::new(CapturingSender {
+                            seen_bytes: sender_cap,
+                        }),
+                        rate_limit: Duration::ZERO,
+                    },
+                );
+                (
+                    ActorRegistry::new(actors_map, vec![]),
+                    SenderRegistry::new(senders_map),
+                )
+            })
+            .await
+            .unwrap();
+
+        handle
+            .store()
+            .upsert_account(AccountSummary {
+                id: acc_id.clone(),
+                display_name: "Work".to_owned(),
+                email: EmailAddress::address_only("me@example.com").unwrap(),
+                protocol: ProtocolKind::ImapSmtp,
+            })
+            .await
+            .unwrap();
+        let addr = handle.http_addr().unwrap();
+
+        // 1. 懒加载下载附件（带 Bearer Token + 安全响应头）
+        let dl_req = format!(
+            "GET /api/attachments?account=work&folder=INBOX&uid=7&part_id=1 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        );
+        let (dl_head, dl_body) = raw_http(addr, dl_req.as_bytes()).await;
+        assert!(dl_head.starts_with("HTTP/1.1 200 OK"), "head={dl_head}");
+        assert!(dl_head.contains("X-Content-Type-Options: nosniff"));
+        assert!(dl_head.contains("Content-Disposition: attachment;"));
+        assert!(dl_head.contains("filename*=UTF-8''%E6%8A%A5%E5%91%8A-2026.pdf"));
+        assert_eq!(dl_body, download_payload);
+
+        // 2. HTTP /rpc 禁止不经 upload_id 直接引用服务器本地路径
+        let bad_rpc = serde_json::json!({
+            "id": 1,
+            "protocol_version": 1,
+            "request": {
+                "method": "send_message",
+                "params": {
+                    "account": "work",
+                    "idempotency_key": "k-bad",
+                    "message": {
+                        "from": null,
+                        "to": [{"name": null, "address": "bob@example.com"}],
+                        "cc": [],
+                        "bcc": [],
+                        "subject": "bad",
+                        "text_body": "nope",
+                        "html_body": null,
+                        "in_reply_to": null,
+                        "references": [],
+                        "attachments": [{"path": "/etc/passwd", "filename": "x", "content_type": null}],
+                        "save_to": null
+                    }
+                }
+            }
+        })
+        .to_string();
+        let bad_req = format!(
+            "POST /rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_rpc}",
+            bad_rpc.len()
+        );
+        let (bad_head, _) = raw_http(addr, bad_req.as_bytes()).await;
+        assert!(
+            bad_head.starts_with("HTTP/1.1 400 Bad Request"),
+            "head={bad_head}"
+        );
+
+        // 3. 上传临时附件 -> 通过 DELETE 主动删除
+        let tmp_bytes = b"to be deleted";
+        let up_req1 = [
+            format!(
+                "POST /api/attachments/upload?filename=tmp.txt HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                tmp_bytes.len()
+            )
+            .into_bytes(),
+            tmp_bytes.to_vec(),
+        ]
+        .concat();
+        let (up1_head, up1_body) = raw_http(addr, &up_req1).await;
+        assert!(up1_head.starts_with("HTTP/1.1 200 OK"), "head={up1_head}");
+        let up1_json: serde_json::Value = serde_json::from_slice(&up1_body).unwrap();
+        let up1_id = up1_json["upload_id"].as_str().unwrap();
+
+        let remove_req = format!(
+            "DELETE /api/attachments/upload?upload_id={up1_id} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        );
+        let (remove_head, remove_body) = raw_http(addr, remove_req.as_bytes()).await;
+        assert!(
+            remove_head.starts_with("HTTP/1.1 200 OK"),
+            "head={remove_head}"
+        );
+        let remove_json: serde_json::Value = serde_json::from_slice(&remove_body).unwrap();
+        assert_eq!(remove_json["deleted"], serde_json::Value::Bool(true));
+
+        // 4. 上传附件 -> 发信 -> 验证发送器收到准确字节 -> 验证临时文件已自动删除
+        let file_bytes = b"hello real attachment bytes!".to_vec();
+        let up_req2 = [
+            format!(
+                "POST /api/attachments/upload?filename=doc.txt HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                file_bytes.len()
+            )
+            .into_bytes(),
+            file_bytes.clone(),
+        ]
+        .concat();
+        let (up2_head, up2_body) = raw_http(addr, &up_req2).await;
+        assert!(up2_head.starts_with("HTTP/1.1 200 OK"), "head={up2_head}");
+        let up2_json: serde_json::Value = serde_json::from_slice(&up2_body).unwrap();
+        let up2_id = up2_json["upload_id"].as_str().unwrap().to_owned();
+
+        let send_rpc = serde_json::json!({
+            "id": 2,
+            "protocol_version": 1,
+            "request": {
+                "method": "send_message",
+                "params": {
+                    "account": "work",
+                    "idempotency_key": "k-ok-att",
+                    "message": {
+                        "from": null,
+                        "to": [{"name": null, "address": "bob@example.com"}],
+                        "cc": [],
+                        "bcc": [],
+                        "subject": "with attachment",
+                        "text_body": "see attached",
+                        "html_body": null,
+                        "in_reply_to": null,
+                        "references": [],
+                        "attachments": [{
+                            "path": "",
+                            "upload_id": up2_id,
+                            "filename": "doc.txt",
+                            "content_type": "text/plain"
+                        }],
+                        "save_to": null
+                    }
+                }
+            }
+        })
+        .to_string();
+        let send_req = format!(
+            "POST /rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{send_rpc}",
+            send_rpc.len()
+        );
+        let (send_head, send_body) = raw_http(addr, send_req.as_bytes()).await;
+        assert!(send_head.starts_with("HTTP/1.1 200 OK"), "head={send_head}");
+        let send_json: serde_json::Value = serde_json::from_slice(&send_body).unwrap();
+        assert_eq!(send_json["result"]["status"], "ok", "body={send_json}");
+
+        let mut sent_path = None;
+        for _ in 0..40 {
+            if let Some((path, bytes)) = captured.lock().unwrap().first().cloned() {
+                assert_eq!(bytes, file_bytes);
+                sent_path = Some(path);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let sent_path = sent_path.expect("sender should receive uploaded attachment bytes");
+
+        // 等待 OutboxWorker 完成 Sent 状态落盘并自动删除临时上传文件
+        for _ in 0..40 {
+            if !sent_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            !sent_path.exists(),
+            "temp upload file should be deleted after send: {}",
+            sent_path.display()
+        );
+
+        handle.shutdown();
+        handle.wait().await.unwrap();
+    }
+
+    #[test]
+    fn upload_store_purge_orphans_respects_active_ids() {
+        let dir = std::env::temp_dir().join(format!("pigeon-purge-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = UploadStore::new(dir.clone());
+
+        let (active_id, active_path, _) = store.create_upload().unwrap();
+        let (_stale_id, stale_path, _) = store.create_upload().unwrap();
+
+        let mut active = HashSet::new();
+        active.insert(active_id);
+
+        let removed = store.purge_orphans(&active, Duration::ZERO);
+        assert_eq!(removed, 1);
+        assert!(active_path.exists());
+        assert!(!stale_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

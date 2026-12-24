@@ -1,8 +1,9 @@
 //! 通过本机 Unix Domain Socket 或远程 `HTTP` `JSON` + `SSE` 连接 Daemon 的极薄异步客户端。
 
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 
-use mail_core::{AccountId, MailError, SecretValue};
+use mail_core::{AccountId, AttachmentInput, FolderPath, MailError, MessageUid, SecretValue};
 use mail_protocol::{
     Event, EventEnvelope, Request, RequestEnvelope, Response, ResponseEnvelope, ResponseResult,
     decode_line,
@@ -16,6 +17,14 @@ use tokio::net::UnixStream;
 
 use crate::config::ClientTarget;
 use crate::error::CliError;
+
+/// `HTTP` 临时附件上传响应体。
+#[derive(serde::Deserialize)]
+struct UploadResp {
+    upload_id: String,
+    filename: String,
+    content_type: String,
+}
 
 /// 内部传输层枚举：本机 Unix Socket 或远程 `HTTP` + `SSE`。
 #[derive(Debug, Clone)]
@@ -69,6 +78,12 @@ impl DaemonClient {
         }
     }
 
+    /// 返回当前客户端是否使用远程 `HTTP` 传输模式。
+    #[must_use]
+    pub fn is_http(&self) -> bool {
+        matches!(self.transport, ClientTransport::Http { .. })
+    }
+
     /// 发送单次请求并等待对应响应。
     pub async fn request(&self, req: Request) -> Result<Response, CliError> {
         match &self.transport {
@@ -78,6 +93,192 @@ impl DaemonClient {
                 token,
                 http,
             } => http_request(http, base_url, token.as_ref(), req).await,
+        }
+    }
+
+    /// 按需懒加载远端邮件附件并保存到本机路径（`Unix` 模式走 `SaveAttachment` RPC，`HTTP` 模式走 `GET /api/attachments`）。
+    pub async fn download_attachment(
+        &self,
+        account: &AccountId,
+        folder: &FolderPath,
+        uid: MessageUid,
+        part_id: &str,
+        dest_path: &Path,
+    ) -> Result<Response, CliError> {
+        match &self.transport {
+            ClientTransport::Unix(_) => {
+                self.request(Request::SaveAttachment {
+                    account: account.clone(),
+                    folder: folder.clone(),
+                    uid,
+                    part_id: part_id.to_owned(),
+                    dest_path: dest_path.to_path_buf(),
+                })
+                .await
+            }
+            ClientTransport::Http {
+                base_url,
+                token,
+                http,
+            } => {
+                let url = format!("{base_url}/api/attachments");
+                let mut builder = http.get(&url).query(&[
+                    ("account", account.as_str()),
+                    ("folder", folder.as_str()),
+                    ("uid", &uid.get().to_string()),
+                    ("part_id", part_id),
+                ]);
+                if let Some(tok) = token {
+                    builder = builder.bearer_auth(tok.expose());
+                }
+                let resp = builder.send().await.map_err(|err| {
+                    CliError::Local(MailError::DaemonUnavailable {
+                        socket_path: url.clone(),
+                        reason: err.to_string(),
+                    })
+                })?;
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let bytes = resp.bytes().await.unwrap_or_default();
+                    if let Ok(env) = serde_json::from_slice::<ResponseEnvelope>(&bytes)
+                        && let ResponseResult::Err { error } = env.result
+                    {
+                        return Err(CliError::Rpc(error));
+                    }
+                    return Err(CliError::Local(MailError::ProtocolError {
+                        protocol: "pigeon-http",
+                        reason: format!("GET /api/attachments returned HTTP {status}"),
+                    }));
+                }
+                let content_type = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("application/octet-stream")
+                    .to_owned();
+                let filename = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_DISPOSITION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_disposition_filename)
+                    .unwrap_or_else(|| "attachment".to_owned());
+                let bytes = resp.bytes().await.map_err(|err| {
+                    CliError::Local(MailError::ConnectionFailed {
+                        reason: format!("failed to read attachment body: {err}"),
+                    })
+                })?;
+                let safe_name = sanitize_cli_filename(&filename);
+                let final_path = if dest_path.is_dir() {
+                    dest_path.join(&safe_name)
+                } else {
+                    dest_path.to_path_buf()
+                };
+                if let Some(parent) = final_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    fs::create_dir_all(parent).map_err(|err| {
+                        CliError::Local(MailError::Internal(format!(
+                            "failed to create destination directory `{}`: {err}",
+                            parent.display()
+                        )))
+                    })?;
+                }
+                fs::write(&final_path, &bytes).map_err(|err| {
+                    CliError::Local(MailError::Internal(format!(
+                        "failed to write attachment `{}`: {err}",
+                        final_path.display()
+                    )))
+                })?;
+                Ok(Response::AttachmentSaved {
+                    path: final_path,
+                    filename: safe_name,
+                    content_type,
+                    size_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                })
+            }
+        }
+    }
+
+    /// 上传本机附件文件到远程 `HTTP` Daemon 临时存储（`Unix` 模式直接返回本地路径引用，不复制）。
+    pub async fn upload_attachment(&self, path: &Path) -> Result<AttachmentInput, CliError> {
+        const MAX_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("attachment")
+            .to_owned();
+        match &self.transport {
+            ClientTransport::Unix(_) => Ok(AttachmentInput {
+                path: path.to_path_buf(),
+                upload_id: None,
+                filename: None,
+                content_type: None,
+            }),
+            ClientTransport::Http {
+                base_url,
+                token,
+                http,
+            } => {
+                let meta = fs::metadata(path).map_err(|err| {
+                    CliError::Local(MailError::InvalidInput {
+                        field: "attachment",
+                        reason: format!("failed to stat `{}`: {err}", path.display()),
+                    })
+                })?;
+                if meta.len() > MAX_UPLOAD_BYTES {
+                    return Err(CliError::Local(MailError::InvalidInput {
+                        field: "attachment",
+                        reason: format!(
+                            "attachment `{}` exceeds maximum {MAX_UPLOAD_BYTES} bytes",
+                            path.display()
+                        ),
+                    }));
+                }
+                let bytes = fs::read(path).map_err(|err| {
+                    CliError::Local(MailError::InvalidInput {
+                        field: "attachment",
+                        reason: format!("failed to read `{}`: {err}", path.display()),
+                    })
+                })?;
+                let url = format!("{base_url}/api/attachments/upload");
+                let mut builder = http
+                    .post(&url)
+                    .query(&[("filename", filename.as_str())])
+                    .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                    .body(bytes);
+                if let Some(tok) = token {
+                    builder = builder.bearer_auth(tok.expose());
+                }
+                let resp = builder.send().await.map_err(|err| {
+                    CliError::Local(MailError::DaemonUnavailable {
+                        socket_path: url.clone(),
+                        reason: err.to_string(),
+                    })
+                })?;
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let body = resp.bytes().await.unwrap_or_default();
+                    if let Ok(env) = serde_json::from_slice::<ResponseEnvelope>(&body)
+                        && let ResponseResult::Err { error } = env.result
+                    {
+                        return Err(CliError::Rpc(error));
+                    }
+                    return Err(CliError::Local(MailError::ProtocolError {
+                        protocol: "pigeon-http",
+                        reason: format!("POST /api/attachments/upload returned HTTP {status}"),
+                    }));
+                }
+                let parsed: UploadResp = resp.json().await.map_err(|err| {
+                    CliError::Local(MailError::ProtocolError {
+                        protocol: "pigeon-http",
+                        reason: format!("invalid upload response JSON: {err}"),
+                    })
+                })?;
+                Ok(AttachmentInput {
+                    path: PathBuf::new(),
+                    upload_id: Some(parsed.upload_id),
+                    filename: Some(parsed.filename),
+                    content_type: Some(parsed.content_type),
+                })
+            }
         }
     }
 
@@ -340,4 +541,74 @@ async fn read_bounded_line(
         }));
     }
     Ok(Some(buf))
+}
+
+fn sanitize_cli_filename(raw: &str) -> String {
+    let stripped = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let cleaned: String = stripped
+        .chars()
+        .filter(|c| !c.is_control() && *c != '"' && *c != '\'')
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "attachment".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn parse_content_disposition_filename(header: &str) -> Option<String> {
+    for part in header.split(';') {
+        let trimmed = part.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("filename*=")
+            .or_else(|| trimmed.strip_prefix("FILENAME*="))
+            && let Some(encoded) = rest
+                .strip_prefix("UTF-8''")
+                .or_else(|| rest.strip_prefix("utf-8''"))
+        {
+            return Some(percent_decode_str(encoded.trim_matches('"')));
+        }
+    }
+    for part in header.split(';') {
+        let trimmed = part.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("filename=")
+            .or_else(|| trimmed.strip_prefix("FILENAME="))
+        {
+            let name = rest.trim_matches('"').trim();
+            if !name.is_empty() {
+                return Some(name.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn percent_decode_str(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }

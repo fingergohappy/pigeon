@@ -64,6 +64,23 @@ pub enum ClientCommand {
         /// 邮件 UID（非零正整数）。
         uid: u32,
     },
+    /// 按需懒加载并下载指定邮件的附件到本地文件或目录。
+    Download {
+        /// 目标账号 ID。
+        #[arg(long)]
+        account: String,
+        /// 所在目录路径（默认 `INBOX`）。
+        #[arg(long, default_value = "INBOX")]
+        folder: String,
+        /// 邮件 UID（非零正整数）。
+        uid: u32,
+        /// 附件分片编号（`part_id`，默认 `1`）。
+        #[arg(long, default_value = "1")]
+        part: String,
+        /// 输出文件或目录路径。
+        #[arg(long, short = 'o')]
+        out: PathBuf,
+    },
     /// 在草稿箱原位创建标准草稿（携带 `\Draft \Seen` 标记）。
     Draft {
         /// 目标账号 ID。
@@ -270,6 +287,24 @@ pub async fn execute(target: ClientTarget, json: bool, cmd: ClientCommand) -> Re
             };
             print_response(&client.request(req).await?, json)
         }
+        ClientCommand::Download {
+            account,
+            folder,
+            uid,
+            part,
+            out,
+        } => {
+            let resp = client
+                .download_attachment(
+                    &AccountId::new(account)?,
+                    &FolderPath::new(folder)?,
+                    MessageUid::new(uid)?,
+                    &part,
+                    &out,
+                )
+                .await?;
+            print_response(&resp, json)
+        }
         ClientCommand::Draft {
             account,
             to,
@@ -282,7 +317,8 @@ pub async fn execute(target: ClientTarget, json: bool, cmd: ClientCommand) -> Re
             folder,
             in_reply_to,
         } => {
-            let msg = build_outgoing(to, cc, bcc, subject, body, html, attachments, in_reply_to)?;
+            let resolved_atts = resolve_cli_attachments(&client, attachments).await?;
+            let msg = build_outgoing(to, cc, bcc, subject, body, html, resolved_atts, in_reply_to)?;
             let req = Request::SaveDraft {
                 account: AccountId::new(account)?,
                 folder: folder.map(FolderPath::new).transpose()?,
@@ -317,7 +353,8 @@ pub async fn execute(target: ClientTarget, json: bool, cmd: ClientCommand) -> Re
             attachments,
             save_to,
         } => {
-            let mut msg = build_outgoing(to, cc, bcc, subject, body, html, attachments, None)?;
+            let resolved_atts = resolve_cli_attachments(&client, attachments).await?;
+            let mut msg = build_outgoing(to, cc, bcc, subject, body, html, resolved_atts, None)?;
             msg.save_to = save_to.map(FolderPath::new).transpose()?;
             let req = Request::SendMessage {
                 account: AccountId::new(account)?,
@@ -439,6 +476,26 @@ async fn lookup_account_email(
 }
 
 /// 将 CLI 原始参数校验并组装为强类型 [`OutgoingMessage`]。
+async fn resolve_cli_attachments(
+    client: &DaemonClient,
+    paths: Vec<PathBuf>,
+) -> Result<Vec<AttachmentInput>, CliError> {
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        if client.is_http() {
+            out.push(client.upload_attachment(&path).await?);
+        } else {
+            out.push(AttachmentInput {
+                path,
+                upload_id: None,
+                filename: None,
+                content_type: None,
+            });
+        }
+    }
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_outgoing(
     to: Vec<String>,
@@ -447,20 +504,12 @@ fn build_outgoing(
     subject: String,
     text_body: Option<String>,
     html_body: Option<String>,
-    attachment_paths: Vec<PathBuf>,
+    attachments: Vec<AttachmentInput>,
     in_reply_to: Option<String>,
 ) -> Result<OutgoingMessage, MailError> {
     let parse_list = |list: Vec<String>| -> Result<Vec<EmailAddress>, MailError> {
         list.into_iter().map(EmailAddress::address_only).collect()
     };
-    let attachments = attachment_paths
-        .into_iter()
-        .map(|path| AttachmentInput {
-            path,
-            filename: None,
-            content_type: None,
-        })
-        .collect();
 
     Ok(OutgoingMessage {
         from: None,
@@ -535,10 +584,32 @@ fn print_response(resp: &Response, json: bool) -> Result<(), CliError> {
                 "Folder:  {} (uid={})",
                 detail.summary.folder, detail.summary.uid
             )?;
+            if !detail.attachments.is_empty() {
+                writeln!(stdout, "Attachments:")?;
+                for att in &detail.attachments {
+                    writeln!(
+                        stdout,
+                        "  [{}] {} ({}, {} bytes)",
+                        att.part_id, att.filename, att.content_type, att.size_bytes
+                    )?;
+                }
+            }
             writeln!(stdout)?;
             if let Some(body) = &detail.text_body {
                 writeln!(stdout, "{body}")?;
             }
+        }
+        Response::AttachmentSaved {
+            path,
+            filename,
+            content_type,
+            size_bytes,
+        } => {
+            writeln!(
+                stdout,
+                "saved attachment `{filename}` ({content_type}, {size_bytes} bytes) -> {}",
+                path.display()
+            )?;
         }
         Response::DraftSaved { folder, uid } => {
             writeln!(stdout, "draft saved to {folder} (uid={uid})")?;

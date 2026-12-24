@@ -13,9 +13,9 @@ use async_imap::extensions::idle::IdleResponse;
 use async_imap::types::Fetch;
 use futures_util::TryStreamExt;
 use mail_core::{
-    AccessTokenProvider, AccountId, Folder, FolderPath, IdleWakeup, MailBackend, MailError,
-    MessageDetail, MessageSummary, MessageUid, ModSeq, OutgoingMessage, SecretValue, SyncCursor,
-    SyncReport, UidValidity,
+    AccessTokenProvider, AccountId, AttachmentData, Folder, FolderPath, IdleWakeup, MailBackend,
+    MailError, MessageDetail, MessageSummary, MessageUid, ModSeq, OutgoingMessage, SecretValue,
+    SyncCursor, SyncReport, UidValidity,
 };
 use rustls::ClientConfig;
 use rustls::RootCertStore;
@@ -27,7 +27,9 @@ use tracing::{debug, info};
 
 use crate::config::{ImapConfig, ImapSecurity};
 use crate::draft::build_raw_draft;
-use crate::parser::{map_imap_flag, parse_header_summary, parse_raw_message};
+use crate::parser::{
+    extract_attachment_from_raw, map_imap_flag, parse_header_summary, parse_raw_message,
+};
 use crate::special_use::{detect_special_use, find_drafts_folder, find_sent_folder};
 use crate::utf7::decode_modified_utf7;
 
@@ -78,6 +80,8 @@ const SUMMARY_FETCH_QUERY: &str = "(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELD
 
 /// 单个常规 IMAP 读写/同步操作默认超时时间（防止半开连接永久挂死 Actor）。
 const IMAP_OP_TIMEOUT: Duration = Duration::from_secs(45);
+/// 单次附件按需拉取超时（大附件适当放宽至 90 秒）。
+const IMAP_ATTACHMENT_TIMEOUT: Duration = Duration::from_secs(90);
 /// 轻量控制指令（`EXAMINE` / `NOOP` / `IDLE init` / `DONE`）默认超时时间。
 const IMAP_QUICK_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -339,6 +343,43 @@ impl MailBackend for ImapBackend {
                     IMAP_OP_TIMEOUT,
                     "fetch_message",
                     fetch_message_inner(s, selected, folder, uid),
+                )
+                .await
+            }
+        };
+        if res.is_err() {
+            self.reset_session();
+        }
+        res
+    }
+
+    async fn fetch_attachment(
+        &mut self,
+        folder: &FolderPath,
+        uid: MessageUid,
+        part_id: &str,
+    ) -> Result<AttachmentData, MailError> {
+        let _ = self.ensure_connected().await?;
+        let Some(session) = self.session.as_mut() else {
+            return Err(MailError::Internal(
+                "imap session missing after connect".to_owned(),
+            ));
+        };
+        let selected = &mut self.selected_folder;
+        let res = match session {
+            ImapSession::Tls(s) => {
+                with_imap_timeout(
+                    IMAP_ATTACHMENT_TIMEOUT,
+                    "fetch_attachment",
+                    fetch_attachment_inner(s, selected, folder, uid, part_id),
+                )
+                .await
+            }
+            ImapSession::Plain(s) => {
+                with_imap_timeout(
+                    IMAP_ATTACHMENT_TIMEOUT,
+                    "fetch_attachment",
+                    fetch_attachment_inner(s, selected, folder, uid, part_id),
                 )
                 .await
             }
@@ -939,6 +980,40 @@ where
     })?;
 
     parse_raw_message(folder, uid, flags, size_bytes, raw)
+}
+
+/// 泛型实现按需懒加载附件（`BODY.PEEK[]` 不修改 `\Seen` 状态，也不写本地 SQLite）。
+async fn fetch_attachment_inner<T>(
+    session: &mut Session<T>,
+    selected: &mut Option<(FolderPath, bool)>,
+    folder: &FolderPath,
+    uid: MessageUid,
+    part_id: &str,
+) -> Result<AttachmentData, MailError>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    ensure_selected(session, selected, folder, false).await?;
+    let fetches: Vec<Fetch> = session
+        .uid_fetch(uid.to_string(), "(UID BODY.PEEK[])")
+        .await
+        .map_err(imap_err)?
+        .try_collect()
+        .await
+        .map_err(imap_err)?;
+
+    let Some(fetch) = fetches.into_iter().next() else {
+        return Err(MailError::MessageNotFound {
+            folder: folder.clone(),
+            uid,
+        });
+    };
+    let raw = fetch.body().ok_or_else(|| MailError::ProtocolError {
+        protocol: "imap",
+        reason: format!("server returned empty body for uid={uid} in `{folder}`"),
+    })?;
+
+    extract_attachment_from_raw(folder, uid, part_id, raw)
 }
 
 /// 泛型实现原位写入标准草稿：`APPEND <drafts> (\Draft \Seen) <mime bytes>`。

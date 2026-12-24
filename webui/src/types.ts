@@ -81,6 +81,13 @@ export interface AttachmentMeta {
   part_id: string;
 }
 
+export interface UploadedAttachment {
+  upload_id: string;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+}
+
 export interface MessageDetail {
   summary: MessageSummary;
   cc: EmailAddress[];

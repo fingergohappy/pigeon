@@ -3,13 +3,13 @@
 //! 复用 [`crate::server::dispatch_request`]，确保所有 `CLI` 与 `WebUI` 命令和本机 Unix Socket 语义完全一致。
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use mail_core::{AccountId, MailError, SecretValue};
+use mail_core::{AccountId, FolderPath, MailError, MessageUid, SecretValue};
 use mail_protocol::{
     Event, MAX_FRAME_BYTES, PROTOCOL_VERSION, Request, RequestEnvelope, Response, ResponseEnvelope,
     RpcError, encode_line,
@@ -18,15 +18,21 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::mpsc;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, warn};
 
 use crate::server::{ServerState, codec_error_to_rpc_error, dispatch_request};
+use crate::uploads::{MAX_UPLOAD_BYTES, is_valid_upload_id, sanitize_filename};
 
 /// `HTTP` 请求头最大字节数（16 KiB，防止恶意慢速大头撑爆内存）。
 const MAX_HEADER_BYTES: usize = 16 * 1024;
-/// 单条 `HTTP` 请求读取超时（防止慢连接/半开连接永久占住 FD 和任务）。
+/// 单条 `HTTP` 请求头/JSON 读取超时（防止慢连接/半开连接永久占住 FD 和任务）。
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// 单次附件上传流读取超时（大文件在较慢链路上放宽至 120 秒）。
+const HTTP_UPLOAD_READ_TIMEOUT: Duration = Duration::from_secs(120);
+/// 附件上传流式分块大小（64 KiB）。
+const UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
 /// `SSE` 心跳保活间隔（主动探测已断开的远端 TCP 连接并及时释放 FD）。
 const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 /// `accept()` 失败时的退避时间（防止 `EMFILE` 等错误触发零延迟空转打满 CPU）。
@@ -89,20 +95,21 @@ pub(crate) async fn http_accept_loop(
     }
 }
 
-struct HttpRequest {
+struct HttpHead {
     method: String,
     target: String,
     headers: Vec<(String, String)>,
-    body: Vec<u8>,
+    content_len: usize,
+    leftover: Vec<u8>,
 }
 
 enum ParseError {
     Eof,
     BadRequest(&'static str),
-    PayloadTooLarge,
 }
 
-/// 处理单条 `HTTP/1.1` 连接并路由到 `CORS` 预检、`/healthz`、`/rpc`、`/events` 与 `/ui/*`。
+/// 处理单条 `HTTP/1.1` 连接并路由到 `CORS` 预检、`/healthz`、`/rpc`、`/events`、`/api/attachments*` 与 `/ui/*`。
+#[allow(clippy::too_many_lines)]
 async fn handle_http_connection(
     stream: TcpStream,
     state: Arc<ServerState>,
@@ -111,28 +118,13 @@ async fn handle_http_connection(
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 
-    let Ok(res) = tokio::time::timeout(HTTP_READ_TIMEOUT, read_http_request(&mut reader)).await
-    else {
-        debug!("http request read timed out");
+    let Ok(res) = tokio::time::timeout(HTTP_READ_TIMEOUT, read_http_head(&mut reader)).await else {
+        debug!("http request head read timed out");
         return Ok(());
     };
-    let req_res = res?;
-
-    let req = match req_res {
-        Ok(r) => r,
+    let head = match res? {
+        Ok(h) => h,
         Err(ParseError::Eof) => return Ok(()),
-        Err(ParseError::PayloadTooLarge) => {
-            let err = RpcError {
-                code: "FRAME_TOO_LARGE".to_owned(),
-                message: format!("request body exceeds maximum {MAX_FRAME_BYTES} bytes"),
-                exit_code: 2,
-                retryable: false,
-            };
-            let body = serde_json::to_vec(&ResponseEnvelope::err(0, err))
-                .unwrap_or_else(|_| b"{}".to_vec());
-            return write_json_response(&mut write_half, "413 Payload Too Large", &body, Some("*"))
-                .await;
-        }
         Err(ParseError::BadRequest(msg)) => {
             let err = RpcError {
                 code: "BAD_REQUEST".to_owned(),
@@ -146,34 +138,94 @@ async fn handle_http_connection(
         }
     };
 
-    let cors_origin = resolve_cors_origin(&req.headers, &opts.cors_origins);
-    if req.method == "OPTIONS" {
-        return write_cors_preflight(&mut write_half, cors_origin).await;
+    let cors_origin = resolve_cors_origin(&head.headers, &opts.cors_origins).map(str::to_owned);
+    let cors_ref = cors_origin.as_deref();
+    if head.method == "OPTIONS" {
+        return write_cors_preflight(&mut write_half, cors_ref).await;
     }
 
-    let (path, query) = req
+    let (path, query) = head
         .target
         .split_once('?')
-        .map_or((req.target.as_str(), ""), |(p, q)| (p, q));
+        .map_or((head.target.as_str(), ""), |(p, q)| (p, q));
 
-    match (req.method.as_str(), path) {
+    match (head.method.as_str(), path) {
         ("GET", "/healthz") => {
             let body = serde_json::to_vec(&json!({ "status": "ok", "pid": state.pid }))
                 .unwrap_or_else(|_| b"{}".to_vec());
-            write_json_response(&mut write_half, "200 OK", &body, cors_origin).await
+            write_json_response(&mut write_half, "200 OK", &body, cors_ref).await
         }
         ("POST", "/rpc") => {
-            if !check_bearer_auth(&req.headers, opts.token.as_ref()) {
-                return write_unauthorized(&mut write_half, cors_origin).await;
+            if !check_bearer_auth(&head.headers, opts.token.as_ref()) {
+                return write_unauthorized(&mut write_half, cors_ref).await;
             }
-            handle_rpc(&mut write_half, &req.body, &state, cors_origin).await
+            if head.content_len > MAX_FRAME_BYTES {
+                let err = RpcError {
+                    code: "FRAME_TOO_LARGE".to_owned(),
+                    message: format!("request body exceeds maximum {MAX_FRAME_BYTES} bytes"),
+                    exit_code: 2,
+                    retryable: false,
+                };
+                let body = serde_json::to_vec(&ResponseEnvelope::err(0, err))
+                    .unwrap_or_else(|_| b"{}".to_vec());
+                return write_json_response(
+                    &mut write_half,
+                    "413 Payload Too Large",
+                    &body,
+                    cors_ref,
+                )
+                .await;
+            }
+            let Ok(body_res) = tokio::time::timeout(
+                HTTP_READ_TIMEOUT,
+                read_http_body(&mut reader, head.leftover, head.content_len),
+            )
+            .await
+            else {
+                debug!("http rpc body read timed out");
+                return Ok(());
+            };
+            let body = match body_res? {
+                Ok(b) => b,
+                Err(msg) => {
+                    return write_bad_request(&mut write_half, msg, cors_ref).await;
+                }
+            };
+            handle_rpc(&mut write_half, &body, &state, cors_ref).await
+        }
+        ("POST", "/api/attachments/upload") => {
+            if !check_bearer_auth(&head.headers, opts.token.as_ref()) {
+                return write_unauthorized(&mut write_half, cors_ref).await;
+            }
+            let query_owned = query.to_owned();
+            handle_upload_attachment(
+                &mut reader,
+                &mut write_half,
+                head,
+                &query_owned,
+                &state,
+                cors_ref,
+            )
+            .await
+        }
+        ("DELETE", "/api/attachments/upload") => {
+            if !check_bearer_auth(&head.headers, opts.token.as_ref()) {
+                return write_unauthorized(&mut write_half, cors_ref).await;
+            }
+            handle_delete_upload(&mut write_half, query, &state, cors_ref).await
+        }
+        ("GET", "/api/attachments") => {
+            if !check_bearer_auth(&head.headers, opts.token.as_ref()) {
+                return write_unauthorized(&mut write_half, cors_ref).await;
+            }
+            handle_download_attachment(&mut write_half, query, &state, cors_ref).await
         }
         ("GET", "/events") => {
-            if !check_sse_auth(&req.headers, query, opts.token.as_ref()) {
-                return write_unauthorized(&mut write_half, cors_origin).await;
+            if !check_sse_auth(&head.headers, query, opts.token.as_ref()) {
+                return write_unauthorized(&mut write_half, cors_ref).await;
             }
             let account = parse_query_param(query, "account").and_then(|v| AccountId::new(v).ok());
-            handle_sse_events(&mut reader, &mut write_half, account, &state, cors_origin).await
+            handle_sse_events(&mut reader, &mut write_half, account, &state, cors_ref).await
         }
         ("GET", "/" | "/ui") if opts.external_ui.is_some() => {
             let resp = "HTTP/1.1 302 Found\r\nLocation: /ui/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -188,13 +240,13 @@ async fn handle_http_connection(
         _ => {
             let err = RpcError {
                 code: "NOT_FOUND".to_owned(),
-                message: format!("unknown endpoint: {} {path}", req.method),
+                message: format!("unknown endpoint: {} {path}", head.method),
                 exit_code: 4,
                 retryable: false,
             };
             let body = serde_json::to_vec(&ResponseEnvelope::err(0, err))
                 .unwrap_or_else(|_| b"{}".to_vec());
-            write_json_response(&mut write_half, "404 Not Found", &body, cors_origin).await
+            write_json_response(&mut write_half, "404 Not Found", &body, cors_ref).await
         }
     }
 }
@@ -290,7 +342,7 @@ async fn handle_rpc(
     state: &ServerState,
     cors_origin: Option<&str>,
 ) -> io::Result<()> {
-    let envelope = if let Ok(env) = serde_json::from_slice::<RequestEnvelope>(body) {
+    let mut envelope = if let Ok(env) = serde_json::from_slice::<RequestEnvelope>(body) {
         env
     } else if let Ok(req) = serde_json::from_slice::<Request>(body) {
         RequestEnvelope::new(1, req)
@@ -319,6 +371,32 @@ async fn handle_rpc(
         return write_json_response(write_half, "400 Bad Request", &encoded, cors_origin).await;
     }
 
+    // HTTP 安全护栏：禁止远程客户端指定服务器本机任意路径读写文件。
+    match &mut envelope.request {
+        Request::SaveAttachment { .. } => {
+            return write_bad_request(
+                write_half,
+                "use GET /api/attachments over HTTP",
+                cors_origin,
+            )
+            .await;
+        }
+        Request::SendMessage { message, .. } | Request::SaveDraft { message, .. } => {
+            for att in &mut message.attachments {
+                if att.upload_id.is_none() {
+                    return write_bad_request(
+                        write_half,
+                        "attachments over HTTP must be uploaded via POST /api/attachments/upload first",
+                        cors_origin,
+                    )
+                    .await;
+                }
+                att.path = PathBuf::new();
+            }
+        }
+        _ => {}
+    }
+
     if matches!(envelope.request, Request::Shutdown) {
         let resp = ResponseEnvelope::ok(envelope.id, Response::ShutdownAck);
         let encoded = serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec());
@@ -333,6 +411,240 @@ async fn handle_rpc(
     let reply = dispatch_request(envelope.id, envelope.request, state).await;
     let encoded = serde_json::to_vec(&reply).unwrap_or_else(|_| b"{}".to_vec());
     write_json_response(write_half, "200 OK", &encoded, cors_origin).await
+}
+
+/// 处理 `POST /api/attachments/upload`：流式落盘到临时目录（限制 25 MiB），返回 `upload_id`。
+#[allow(clippy::too_many_arguments)]
+async fn handle_upload_attachment(
+    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    write_half: &mut tokio::net::tcp::OwnedWriteHalf,
+    head: HttpHead,
+    query: &str,
+    state: &ServerState,
+    cors_origin: Option<&str>,
+) -> io::Result<()> {
+    if head.content_len == 0 {
+        return write_bad_request(write_half, "empty upload body", cors_origin).await;
+    }
+    if head.content_len > MAX_UPLOAD_BYTES {
+        let err = RpcError {
+            code: "PAYLOAD_TOO_LARGE".to_owned(),
+            message: format!("attachment exceeds maximum {MAX_UPLOAD_BYTES} bytes"),
+            exit_code: 2,
+            retryable: false,
+        };
+        let body =
+            serde_json::to_vec(&ResponseEnvelope::err(0, err)).unwrap_or_else(|_| b"{}".to_vec());
+        return write_json_response(write_half, "413 Payload Too Large", &body, cors_origin).await;
+    }
+
+    let raw_filename = parse_query_param(query, "filename")
+        .or_else(|| header_value(&head.headers, "x-filename").map(percent_decode))
+        .unwrap_or_else(|| "attachment".to_owned());
+    let filename = sanitize_filename(&raw_filename);
+    let content_type = header_value(&head.headers, "content-type")
+        .map(|s| s.split(';').next().unwrap_or(s).trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "application/octet-stream".to_owned());
+
+    let (upload_id, temp_path, file) = match state.uploads.create_upload() {
+        Ok(created) => created,
+        Err(err) => {
+            let body = serde_json::to_vec(&ResponseEnvelope::err(0, err))
+                .unwrap_or_else(|_| b"{}".to_vec());
+            return write_json_response(
+                write_half,
+                "500 Internal Server Error",
+                &body,
+                cors_origin,
+            )
+            .await;
+        }
+    };
+
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(4);
+    let writer_task = tokio::task::spawn_blocking(move || -> io::Result<()> {
+        let mut f = file;
+        while let Some(chunk) = rx.blocking_recv() {
+            f.write_all(&chunk)?;
+        }
+        f.flush()?;
+        Ok(())
+    });
+
+    let stream_res = tokio::time::timeout(HTTP_UPLOAD_READ_TIMEOUT, async {
+        let mut remaining = head.content_len;
+        if !head.leftover.is_empty() && remaining > 0 {
+            let take = remaining.min(head.leftover.len());
+            let chunk = head.leftover[..take].to_vec();
+            remaining -= take;
+            tx.send(chunk)
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "upload writer stopped"))?;
+        }
+        let mut buf = vec![0u8; UPLOAD_CHUNK_BYTES];
+        while remaining > 0 {
+            let to_read = buf.len().min(remaining);
+            let n = reader.read(&mut buf[..to_read]).await?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated upload body",
+                ));
+            }
+            remaining -= n;
+            tx.send(buf[..n].to_vec())
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "upload writer stopped"))?;
+        }
+        Ok::<(), io::Error>(())
+    })
+    .await;
+    drop(tx);
+
+    let write_res = writer_task
+        .await
+        .unwrap_or_else(|err| Err(io::Error::other(format!("upload writer panicked: {err}"))));
+
+    if let (Ok(Ok(())), Ok(())) = (stream_res, write_res) {
+        let body = serde_json::to_vec(&json!({
+            "upload_id": upload_id,
+            "filename": filename,
+            "content_type": content_type,
+            "size_bytes": head.content_len,
+        }))
+        .unwrap_or_else(|_| b"{}".to_vec());
+        write_json_response(write_half, "200 OK", &body, cors_origin).await
+    } else {
+        let _ = fs::remove_file(&temp_path);
+        write_bad_request(
+            write_half,
+            "failed to stream attachment upload",
+            cors_origin,
+        )
+        .await
+    }
+}
+
+/// 处理 `DELETE /api/attachments/upload?upload_id=...`：主动清理未发送的临时上传文件。
+async fn handle_delete_upload(
+    write_half: &mut tokio::net::tcp::OwnedWriteHalf,
+    query: &str,
+    state: &ServerState,
+    cors_origin: Option<&str>,
+) -> io::Result<()> {
+    let Some(upload_id) = parse_query_param(query, "upload_id") else {
+        return write_bad_request(write_half, "missing upload_id query parameter", cors_origin)
+            .await;
+    };
+    if !is_valid_upload_id(&upload_id) {
+        return write_bad_request(write_half, "invalid upload_id format", cors_origin).await;
+    }
+    let deleted = state.uploads.delete(&upload_id);
+    let body =
+        serde_json::to_vec(&json!({ "deleted": deleted })).unwrap_or_else(|_| b"{}".to_vec());
+    write_json_response(write_half, "200 OK", &body, cors_origin).await
+}
+
+/// 处理 `GET /api/attachments`：按需懒加载附件字节流并安全回传（不写本地 SQLite）。
+async fn handle_download_attachment(
+    write_half: &mut tokio::net::tcp::OwnedWriteHalf,
+    query: &str,
+    state: &ServerState,
+    cors_origin: Option<&str>,
+) -> io::Result<()> {
+    let Some(account_raw) = parse_query_param(query, "account") else {
+        return write_bad_request(write_half, "missing account parameter", cors_origin).await;
+    };
+    let Ok(account) = AccountId::new(account_raw) else {
+        return write_bad_request(write_half, "invalid account parameter", cors_origin).await;
+    };
+    let Some(folder_raw) = parse_query_param(query, "folder") else {
+        return write_bad_request(write_half, "missing folder parameter", cors_origin).await;
+    };
+    let Ok(folder) = FolderPath::new(folder_raw) else {
+        return write_bad_request(write_half, "invalid folder parameter", cors_origin).await;
+    };
+    let Some(uid_raw) = parse_query_param(query, "uid") else {
+        return write_bad_request(write_half, "missing uid parameter", cors_origin).await;
+    };
+    let Ok(uid_num) = uid_raw.parse::<u32>() else {
+        return write_bad_request(write_half, "invalid uid parameter", cors_origin).await;
+    };
+    let Ok(uid) = MessageUid::new(uid_num) else {
+        return write_bad_request(write_half, "uid must be non-zero", cors_origin).await;
+    };
+    let Some(part_id) = parse_query_param(query, "part_id") else {
+        return write_bad_request(write_half, "missing part_id parameter", cors_origin).await;
+    };
+    let inline_req = parse_query_param(query, "inline")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+
+    let Some(actor) = state.actors.get(&account) else {
+        let err = MailError::AccountNotFound(account);
+        let body =
+            serde_json::to_vec(&ResponseEnvelope::err(0, err)).unwrap_or_else(|_| b"{}".to_vec());
+        return write_json_response(write_half, "404 Not Found", &body, cors_origin).await;
+    };
+
+    let data = match actor.fetch_attachment(folder, uid, part_id).await {
+        Ok(d) => d,
+        Err(err) => {
+            let status = match err {
+                MailError::AccountNotFound(_)
+                | MailError::FolderNotFound(_)
+                | MailError::MessageNotFound { .. } => "404 Not Found",
+                MailError::InvalidInput { .. } => "400 Bad Request",
+                MailError::ConnectionFailed { .. } | MailError::ProtocolError { .. } => {
+                    "502 Bad Gateway"
+                }
+                _ => "500 Internal Server Error",
+            };
+            let body = serde_json::to_vec(&ResponseEnvelope::err(0, err))
+                .unwrap_or_else(|_| b"{}".to_vec());
+            return write_json_response(write_half, status, &body, cors_origin).await;
+        }
+    };
+
+    let mime_base = data
+        .meta
+        .content_type
+        .split(';')
+        .next()
+        .unwrap_or("application/octet-stream")
+        .trim()
+        .to_ascii_lowercase();
+    let safe_inline = inline_req
+        && matches!(
+            mime_base.as_str(),
+            "image/png"
+                | "image/jpeg"
+                | "image/gif"
+                | "image/webp"
+                | "application/pdf"
+                | "text/plain"
+        );
+    let disposition_kind = if safe_inline { "inline" } else { "attachment" };
+    let clean_name = sanitize_filename(&data.meta.filename);
+    let ascii_name = ascii_fallback_filename(&clean_name);
+    let encoded_name = rfc5987_encode(&clean_name);
+    let content_type = if mime_base.is_empty() || mime_base.contains(['\r', '\n']) {
+        "application/octet-stream".to_owned()
+    } else {
+        mime_base
+    };
+    let cors_header = cors_origin.map_or_else(String::new, |o| {
+        format!(
+            "Access-Control-Allow-Origin: {o}\r\nAccess-Control-Expose-Headers: Content-Disposition\r\n"
+        )
+    });
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Disposition: {disposition_kind}; filename=\"{ascii_name}\"; filename*=UTF-8''{encoded_name}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n{cors_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        data.bytes.len()
+    );
+    write_half.write_all(head.as_bytes()).await?;
+    write_half.write_all(&data.bytes).await?;
+    write_half.flush().await
 }
 
 /// 处理 `GET /events`：以标准 `SSE` (`text/event-stream`) 实时推送事件流。
@@ -456,7 +768,7 @@ async fn write_cors_preflight(
         format!("Access-Control-Allow-Origin: {o}\r\n")
     });
     let resp = format!(
-        "HTTP/1.1 204 No Content\r\n{origin_header}Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Max-Age: 86400\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "HTTP/1.1 204 No Content\r\n{origin_header}Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-Filename\r\nAccess-Control-Max-Age: 86400\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
     write_half.write_all(resp.as_bytes()).await?;
     write_half.flush().await
@@ -547,6 +859,66 @@ fn check_sse_auth(
         .is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected_tok.expose().as_bytes()))
 }
 
+fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn ascii_fallback_filename(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && !c.is_ascii_control() && c != '"' && c != '\\' && c != ';' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('_');
+    if trimmed.is_empty() {
+        "attachment".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn rfc5987_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        let is_attr_char = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+            );
+        if is_attr_char {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+async fn write_bad_request(
+    write_half: &mut tokio::net::tcp::OwnedWriteHalf,
+    msg: &str,
+    cors_origin: Option<&str>,
+) -> io::Result<()> {
+    let err = RpcError {
+        code: "BAD_REQUEST".to_owned(),
+        message: msg.to_owned(),
+        exit_code: 2,
+        retryable: false,
+    };
+    let body =
+        serde_json::to_vec(&ResponseEnvelope::err(0, err)).unwrap_or_else(|_| b"{}".to_vec());
+    write_json_response(write_half, "400 Bad Request", &body, cors_origin).await
+}
+
 async fn write_unauthorized(
     write_half: &mut tokio::net::tcp::OwnedWriteHalf,
     cors_origin: Option<&str>,
@@ -593,10 +965,10 @@ async fn write_json_response(
     write_half.flush().await
 }
 
-/// 读取并解析最小 `HTTP/1.1` 请求（带请求头和请求体上限防护）。
-async fn read_http_request<R: tokio::io::AsyncRead + Unpin>(
+/// 第一阶段：仅读取并解析 `HTTP/1.1` 请求头（带请求头大小上限），返回尚未消费的剩余字节。
+async fn read_http_head<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
-) -> io::Result<Result<HttpRequest, ParseError>> {
+) -> io::Result<Result<HttpHead, ParseError>> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     let header_end = loop {
@@ -642,26 +1014,31 @@ async fn read_http_request<R: tokio::io::AsyncRead + Unpin>(
         }
     }
 
-    if content_len > MAX_FRAME_BYTES {
-        return Ok(Err(ParseError::PayloadTooLarge));
-    }
+    Ok(Ok(HttpHead {
+        method: method.to_owned(),
+        target: target.to_owned(),
+        headers,
+        content_len,
+        leftover: buf[header_end..].to_vec(),
+    }))
+}
 
-    let mut body = buf[header_end..].to_vec();
+/// 第二阶段：读取指定长度的 `HTTP` 请求体（用于 `/rpc` 等有界小载荷端点）。
+async fn read_http_body<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    mut body: Vec<u8>,
+    content_len: usize,
+) -> io::Result<Result<Vec<u8>, &'static str>> {
+    let mut tmp = [0u8; 4096];
     while body.len() < content_len {
         let remaining = content_len - body.len();
         let to_read = tmp.len().min(remaining);
         let n = reader.read(&mut tmp[..to_read]).await?;
         if n == 0 {
-            return Ok(Err(ParseError::BadRequest("truncated HTTP body")));
+            return Ok(Err("truncated HTTP body"));
         }
         body.extend_from_slice(&tmp[..n]);
     }
     body.truncate(content_len);
-
-    Ok(Ok(HttpRequest {
-        method: method.to_owned(),
-        target: target.to_owned(),
-        headers,
-        body,
-    }))
+    Ok(Ok(body))
 }

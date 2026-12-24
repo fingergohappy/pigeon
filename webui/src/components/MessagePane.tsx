@@ -5,11 +5,14 @@ import {
   ChevronLeft,
   ChevronRight,
   Code2,
+  Download,
+  Eye,
   FileEdit,
   FileText,
   FolderInput,
   Forward,
   Info,
+  Loader2,
   Mail,
   MailOpen,
   Paperclip,
@@ -30,10 +33,24 @@ import {
   formatShortAddress,
   isFlagged,
   isSeen,
+  type AttachmentMeta,
   type Folder,
   type MessageDetail,
   type MessageSummary,
 } from '../types';
+
+const PREVIEWABLE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+  'application/pdf',
+]);
+
+function isPreviewableAttachment(att: AttachmentMeta): boolean {
+  const base = att.content_type.split(';')[0]?.trim().toLowerCase() ?? '';
+  return PREVIEWABLE_MIMES.has(base);
+}
 import {
   getAccountTone,
   getAvatarTone,
@@ -60,6 +77,13 @@ interface Props {
   onForward: (accountId: string, detail: MessageDetail) => void;
   onEditDraft?: (accountId: string, detail: MessageDetail) => void;
   onMove: (accountId: string, detail: MessageDetail, targetFolder: string) => Promise<void>;
+  onDownloadAttachment: (
+    accountId: string,
+    folder: string,
+    uid: number,
+    att: AttachmentMeta,
+    mode: 'download' | 'preview',
+  ) => Promise<void>;
   onBack?: () => void;
 }
 
@@ -144,12 +168,34 @@ export function MessagePane({
   onForward,
   onEditDraft,
   onMove,
+  onDownloadAttachment,
   onBack,
 }: Props) {
   const [viewMode, setViewMode] = useState<'html' | 'text'>('html');
   const [moving, setMoving] = useState(false);
   const [allowedImageKey, setAllowedImageKey] = useState<string | null>(null);
   const [showMeta, setShowMeta] = useState(false);
+  const [loadingPartKey, setLoadingPartKey] = useState<string | null>(null);
+
+  const handleAttachmentAction = async (
+    att: AttachmentMeta,
+    mode: 'download' | 'preview',
+  ) => {
+    if (!detail) return;
+    const key = `${detail.summary.folder}:${detail.summary.uid}:${att.part_id}:${mode}`;
+    setLoadingPartKey(key);
+    try {
+      await onDownloadAttachment(
+        accountId,
+        detail.summary.folder,
+        detail.summary.uid,
+        att,
+        mode,
+      );
+    } finally {
+      setLoadingPartKey((cur) => (cur === key ? null : cur));
+    }
+  };
 
   const msgKey = detail ? `${accountId}:${detail.summary.folder}:${detail.summary.uid}` : '';
   const senderAddr = detail?.summary.from[0]?.address?.trim().toLowerCase() ?? '';
@@ -636,18 +682,54 @@ export function MessagePane({
 
         {detail.attachments.length > 0 && (
           <div className="mt-3.5 flex flex-wrap gap-2">
-            {detail.attachments.map((att) => (
-              <span
-                key={`${att.part_id}-${att.filename}`}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
-              >
-                <Paperclip className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                <span className="max-w-[220px] truncate font-medium">{att.filename}</span>
-                <span className="tabular-nums text-[var(--text-muted)]">
-                  {formatBytes(att.size_bytes)}
-                </span>
-              </span>
-            ))}
+            {detail.attachments.map((att) => {
+              const dlKey = `${detail.summary.folder}:${detail.summary.uid}:${att.part_id}:download`;
+              const pvKey = `${detail.summary.folder}:${detail.summary.uid}:${att.part_id}:preview`;
+              const isDownloading = loadingPartKey === dlKey;
+              const isPreviewing = loadingPartKey === pvKey;
+              const canPreview = isPreviewableAttachment(att);
+              return (
+                <div
+                  key={`${att.part_id}-${att.filename}`}
+                  className="inline-flex items-center overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] text-xs text-[var(--text-primary)]"
+                >
+                  <button
+                    type="button"
+                    onClick={() => void handleAttachmentAction(att, 'download')}
+                    disabled={isDownloading || isPreviewing}
+                    title={`下载附件 ${att.filename}`}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 transition hover:bg-[var(--bg-hover)] disabled:opacity-60"
+                  >
+                    {isDownloading ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+                    ) : (
+                      <Paperclip className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                    )}
+                    <span className="max-w-[200px] truncate font-medium">{att.filename}</span>
+                    <span className="tabular-nums text-[var(--text-muted)]">
+                      {formatBytes(att.size_bytes)}
+                    </span>
+                    <Download className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  </button>
+                  {canPreview && (
+                    <button
+                      type="button"
+                      onClick={() => void handleAttachmentAction(att, 'preview')}
+                      disabled={isDownloading || isPreviewing}
+                      title={`预览 ${att.filename}`}
+                      aria-label={`预览 ${att.filename}`}
+                      className="border-l border-[var(--border)] px-2 py-1.5 text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-60"
+                    >
+                      {isPreviewing ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+                      ) : (
+                        <Eye className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
       </div>

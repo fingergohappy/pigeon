@@ -6,7 +6,7 @@
 //! - 归档成功 → 推进终态 `ArchivedInSent`。
 //! - 按账号独立维护发信限速时间戳（`rate_limit_ms`），支撑群发限速与断点续发。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
@@ -22,6 +22,7 @@ use tracing::{debug, info, warn};
 
 use crate::actor::ActorRegistry;
 use crate::event_bus::EventBus;
+use crate::uploads::{UPLOAD_ORPHAN_TTL, UploadStore};
 
 /// 轮询兜底间隔（测试下缩短为 150ms，生产环境 5s）。
 #[cfg(not(test))]
@@ -30,6 +31,8 @@ const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
 /// 单轮最多拉取的待处理 Outbox 条数。
 const BATCH_LIMIT: u32 = 32;
+/// 孤儿上传临时文件定时清理间隔（15 分钟）。
+const ORPHAN_SWEEP_INTERVAL: Duration = Duration::from_mins(15);
 
 /// 用于在注册表中统一保存不同协议发送器（SMTP / Gmail API / 内存测试 Sender）的对象安全包装。
 pub trait DynSender: Send + Sync {
@@ -109,6 +112,20 @@ pub fn spawn_outbox_worker(
     shutdown: CancellationToken,
     tracker: &TaskTracker,
 ) -> Arc<Notify> {
+    spawn_outbox_worker_with_uploads(store, actors, senders, event_bus, None, shutdown, tracker)
+}
+
+/// 启动带临时上传自动清理能力的后台 `OutboxWorker`。
+#[must_use]
+pub(crate) fn spawn_outbox_worker_with_uploads(
+    store: AsyncMailStore,
+    actors: ActorRegistry,
+    senders: SenderRegistry,
+    event_bus: EventBus,
+    uploads: Option<UploadStore>,
+    shutdown: CancellationToken,
+    tracker: &TaskTracker,
+) -> Arc<Notify> {
     let notify = Arc::new(Notify::new());
     let notify_handle = Arc::clone(&notify);
 
@@ -117,13 +134,22 @@ pub fn spawn_outbox_worker(
         let mut sent_raw_cache: HashMap<mail_core::OutboxId, Vec<u8>> = HashMap::new();
         // 记录各账号上次成功发信时间，用于 `rate_limit` 限速。
         let mut last_sent_at: HashMap<AccountId, Instant> = HashMap::new();
+        let mut last_sweep_at: Option<Instant> = None;
 
         loop {
+            if let Some(upload_store) = uploads.as_ref()
+                && last_sweep_at.is_none_or(|t| t.elapsed() >= ORPHAN_SWEEP_INTERVAL)
+            {
+                sweep_orphan_uploads(&store, upload_store).await;
+                last_sweep_at = Some(Instant::now());
+            }
+
             if let Err(err) = drain_pending(
                 &store,
                 &actors,
                 &senders,
                 &event_bus,
+                uploads.as_ref(),
                 &mut sent_raw_cache,
                 &mut last_sent_at,
             )
@@ -146,12 +172,29 @@ pub fn spawn_outbox_worker(
     notify
 }
 
+/// 清理超时且未被任何待发 Outbox 引用的临时上传文件。
+async fn sweep_orphan_uploads(store: &AsyncMailStore, uploads: &UploadStore) {
+    let active_ids: HashSet<String> = match store.list_pending_outbox(1000).await {
+        Ok(records) => records
+            .into_iter()
+            .flat_map(|r| r.message.attachments)
+            .filter_map(|att| att.upload_id)
+            .collect(),
+        Err(err) => {
+            warn!(error = %err, "failed to list pending outbox for upload orphan sweep");
+            return;
+        }
+    };
+    let _ = uploads.purge_orphans(&active_ids, UPLOAD_ORPHAN_TTL);
+}
+
 /// 扫描并尝试推进所有尚未到达终态的 Outbox 任务。
 async fn drain_pending(
     store: &AsyncMailStore,
     actors: &ActorRegistry,
     senders: &SenderRegistry,
     event_bus: &EventBus,
+    uploads: Option<&UploadStore>,
     sent_raw_cache: &mut HashMap<mail_core::OutboxId, Vec<u8>>,
     last_sent_at: &mut HashMap<AccountId, Instant>,
 ) -> Result<(), MailError> {
@@ -162,6 +205,7 @@ async fn drain_pending(
             actors,
             senders,
             event_bus,
+            uploads,
             sent_raw_cache,
             last_sent_at,
             record,
@@ -172,11 +216,13 @@ async fn drain_pending(
 }
 
 /// 处理单条 Outbox 记录（严格遵守 `Queued -> Sending -> Sent -> ArchivedInSent` 铁律）。
+#[allow(clippy::too_many_arguments)]
 async fn process_single_record(
     store: &AsyncMailStore,
     actors: &ActorRegistry,
     senders: &SenderRegistry,
     event_bus: &EventBus,
+    uploads: Option<&UploadStore>,
     sent_raw_cache: &mut HashMap<mail_core::OutboxId, Vec<u8>>,
     last_sent_at: &mut HashMap<AccountId, Instant>,
     record: OutboxRecord,
@@ -225,17 +271,26 @@ async fn process_single_record(
                 {
                     publish_outbox_event(event_bus, &sent_rec);
                 }
+                // 外发已成功且完整报文已缓存用于归档，立刻删除临时上传文件（绝不影响本地 CLI 附件）。
+                if let Some(upload_store) = uploads {
+                    upload_store.cleanup_message_uploads(&record.message);
+                }
                 info!(outbox_id = %record.id, account = %record.account_id, "outbox message sent");
                 Some(bytes)
             }
             Err(err) => {
+                let retryable = err.is_retryable();
                 let fail_status = mail_core::OutboxStatus::Failed {
                     reason: err.to_string(),
-                    retryable: err.is_retryable(),
+                    retryable,
                 };
                 if let Ok(failed_rec) = store.transition_outbox_status(record.id, fail_status).await
                 {
                     publish_outbox_event(event_bus, &failed_rec);
+                }
+                // 不可重试的永久失败直接清理临时上传文件；可重试错误保留以便下轮重发。
+                if !retryable && let Some(upload_store) = uploads {
+                    upload_store.cleanup_message_uploads(&record.message);
                 }
                 warn!(outbox_id = %record.id, error = %err, "outbox send failed");
                 return;

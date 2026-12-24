@@ -7,6 +7,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -48,8 +49,11 @@ use crate::actor::{ActorOptions, ActorRegistry, spawn_account_actor_with_options
 use crate::config::{DEFAULT_HTTP_LISTEN, DaemonConfig, StoreLocation};
 use crate::event_bus::EventBus;
 use crate::http_server::{HttpServerOptions, http_accept_loop, validate_http_bind_security};
-use crate::outbox_worker::{AccountSenderEntry, SenderRegistry, spawn_outbox_worker};
+use crate::outbox_worker::{AccountSenderEntry, SenderRegistry, spawn_outbox_worker_with_uploads};
 use crate::secret_store::MultiBackendSecretStore;
+use crate::uploads::{UploadStore, sanitize_filename};
+
+static MEM_UPLOAD_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// 优雅退出时等待在途连接排空的超时时间。
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -101,6 +105,7 @@ pub(crate) struct ServerState {
     pub(crate) config_path: Option<PathBuf>,
     pub(crate) account_configs: Arc<RwLock<HashMap<AccountId, AccountConfig>>>,
     pub(crate) outbox_notify: Arc<Notify>,
+    pub(crate) uploads: UploadStore,
     pub(crate) shutdown: CancellationToken,
 }
 
@@ -572,11 +577,30 @@ async fn start_inner(
         None
     };
 
-    let outbox_notify = spawn_outbox_worker(
+    let (upload_dir, cleanup_uploads_on_exit) = match &config.store {
+        StoreLocation::File(db_path) => {
+            let parent = db_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            (parent.join("tmp").join("uploads"), false)
+        }
+        StoreLocation::Memory => {
+            let seq = MEM_UPLOAD_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            (
+                std::env::temp_dir().join(format!("pigeon-uploads-{}-{seq}", process::id())),
+                true,
+            )
+        }
+    };
+    let uploads = UploadStore::new(upload_dir.clone());
+
+    let outbox_notify = spawn_outbox_worker_with_uploads(
         store.clone(),
         actors.clone(),
         senders.clone(),
         event_bus.clone(),
+        Some(uploads.clone()),
         shutdown.clone(),
         &tracker,
     );
@@ -607,6 +631,7 @@ async fn start_inner(
         config_path: config.config_path.clone(),
         account_configs: Arc::new(RwLock::new(account_map)),
         outbox_notify,
+        uploads,
         shutdown: shutdown.clone(),
     });
 
@@ -658,6 +683,9 @@ async fn start_inner(
                 timeout_secs = SHUTDOWN_DRAIN_TIMEOUT.as_secs(),
                 "timed out waiting for active tasks to drain"
             );
+        }
+        if cleanup_uploads_on_exit {
+            let _ = fs::remove_dir_all(&upload_dir);
         }
     });
 
@@ -960,24 +988,74 @@ pub(crate) async fn dispatch_request(
                 }
             }
         }
-        Request::SaveDraft {
+        Request::SaveAttachment {
             account,
             folder,
-            replace_uid,
-            message,
+            uid,
+            part_id,
+            dest_path,
         } => {
             let actor = state
                 .actors
                 .get(&account)
                 .ok_or(MailError::AccountNotFound(account));
             match actor {
-                Ok(handle) => handle.save_draft(folder, *message, replace_uid).await.map(
-                    |(saved_folder, uid)| Response::DraftSaved {
-                        folder: saved_folder,
-                        uid,
-                    },
-                ),
+                Ok(handle) => match handle.fetch_attachment(folder, uid, part_id).await {
+                    Ok(data) => {
+                        let final_path = if dest_path.is_dir() {
+                            dest_path.join(sanitize_filename(&data.meta.filename))
+                        } else {
+                            dest_path
+                        };
+                        if let Some(parent) =
+                            final_path.parent().filter(|p| !p.as_os_str().is_empty())
+                            && let Err(err) = fs::create_dir_all(parent)
+                        {
+                            Err(MailError::Internal(format!(
+                                "failed to create destination directory `{}`: {err}",
+                                parent.display()
+                            )))
+                        } else if let Err(err) = fs::write(&final_path, &data.bytes) {
+                            Err(MailError::Internal(format!(
+                                "failed to write attachment `{}`: {err}",
+                                final_path.display()
+                            )))
+                        } else {
+                            Ok(Response::AttachmentSaved {
+                                path: final_path,
+                                filename: data.meta.filename,
+                                content_type: data.meta.content_type,
+                                size_bytes: data.meta.size_bytes,
+                            })
+                        }
+                    }
+                    Err(err) => Err(err),
+                },
                 Err(err) => Err(err),
+            }
+        }
+        Request::SaveDraft {
+            account,
+            folder,
+            replace_uid,
+            mut message,
+        } => {
+            if let Err(err) = resolve_outgoing_uploads(&state.uploads, &mut message) {
+                Err(err)
+            } else {
+                let actor = state
+                    .actors
+                    .get(&account)
+                    .ok_or(MailError::AccountNotFound(account));
+                match actor {
+                    Ok(handle) => handle.save_draft(folder, *message, replace_uid).await.map(
+                        |(saved_folder, uid)| Response::DraftSaved {
+                            folder: saved_folder,
+                            uid,
+                        },
+                    ),
+                    Err(err) => Err(err),
+                }
             }
         }
         Request::DeleteMessage {
@@ -1033,26 +1111,30 @@ pub(crate) async fn dispatch_request(
         Request::SendMessage {
             account,
             idempotency_key,
-            message,
+            mut message,
         } => {
-            // 先幂等落盘到 Outbox，广播状态更新，再唤醒后台 OutboxWorker 立即执行外发与归档。
-            state
-                .store
-                .enqueue_outbox(account.clone(), idempotency_key.clone(), *message)
-                .await
-                .map(|record| {
-                    state.event_bus.publish(Event::OutboxUpdated {
-                        account,
-                        outbox_id: record.id,
-                        status: record.status.clone(),
-                    });
-                    state.outbox_notify.notify_one();
-                    Response::SendQueued {
-                        outbox_id: record.id,
-                        idempotency_key,
-                        status: record.status,
-                    }
-                })
+            if let Err(err) = resolve_outgoing_uploads(&state.uploads, &mut message) {
+                Err(err)
+            } else {
+                // 先幂等落盘到 Outbox，广播状态更新，再唤醒后台 OutboxWorker 立即执行外发与归档。
+                state
+                    .store
+                    .enqueue_outbox(account.clone(), idempotency_key.clone(), *message)
+                    .await
+                    .map(|record| {
+                        state.event_bus.publish(Event::OutboxUpdated {
+                            account,
+                            outbox_id: record.id,
+                            status: record.status.clone(),
+                        });
+                        state.outbox_notify.notify_one();
+                        Response::SendQueued {
+                            outbox_id: record.id,
+                            idempotency_key,
+                            status: record.status,
+                        }
+                    })
+            }
         }
         Request::SearchMessages {
             account,
@@ -1250,6 +1332,19 @@ pub(crate) fn codec_error_to_rpc_error(err: &CodecError) -> RpcError {
     }
 }
 
+/// 将消息附件中的 `upload_id` 解析为 Daemon 临时上传文件的绝对路径。
+fn resolve_outgoing_uploads(
+    uploads: &UploadStore,
+    message: &mut mail_core::OutgoingMessage,
+) -> Result<(), MailError> {
+    for att in &mut message.attachments {
+        if let Some(upload_id) = att.upload_id.as_deref() {
+            att.path = uploads.resolve_path(upload_id)?;
+        }
+    }
+    Ok(())
+}
+
 /// 返回请求方法对应的稳定字符串名称，用于错误提示与日志。
 const fn request_name(req: &Request) -> &'static str {
     match req {
@@ -1261,6 +1356,7 @@ const fn request_name(req: &Request) -> &'static str {
         Request::ListFolders { .. } => "list_folders",
         Request::ListMessages { .. } => "list_messages",
         Request::ReadMessage { .. } => "read_message",
+        Request::SaveAttachment { .. } => "save_attachment",
         Request::SaveDraft { .. } => "save_draft",
         Request::DeleteMessage { .. } => "delete_message",
         Request::SendMessage { .. } => "send_message",
