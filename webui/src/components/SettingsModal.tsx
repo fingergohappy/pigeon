@@ -26,6 +26,7 @@ interface Props {
   onChangePrefs: (next: UserPreferences) => void;
   onConfigureAccount?: (accountId: string) => void;
   onAddAccount?: () => void;
+  onRenameAccount?: (accountId: string, displayName: string) => Promise<void>;
   onClose: () => void;
 }
 
@@ -81,6 +82,7 @@ export function SettingsModal({
   onChangePrefs,
   onConfigureAccount,
   onAddAccount,
+  onRenameAccount,
   onClose,
 }: Props) {
   const titleId = useId();
@@ -142,6 +144,11 @@ export function SettingsModal({
 
   const commitAccountLabel = (accountId: string, value: string) => {
     const trimmed = value.trim();
+    setEditingLabelId(null);
+    if (trimmed && onRenameAccount) {
+      void onRenameAccount(accountId, trimmed);
+      return;
+    }
     const nextLabels = { ...prefs.accountLabels };
     if (trimmed) {
       nextLabels[accountId] = trimmed;
@@ -149,7 +156,6 @@ export function SettingsModal({
       delete nextLabels[accountId];
     }
     onChangePrefs({ ...prefs, accountLabels: nextLabels });
-    setEditingLabelId(null);
   };
 
   const removeSender = (addr: string) => {

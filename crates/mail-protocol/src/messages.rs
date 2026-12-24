@@ -254,6 +254,13 @@ pub enum Request {
         #[serde(default)]
         proxy: Option<String>,
     },
+    /// 仅更新账号显示名称 / 备注（不重建连接，秒级同步至 SQLite 与 `config.toml`）。
+    RenameAccount {
+        /// 目标账号 ID。
+        account: AccountId,
+        /// 新的显示名称 / 备注。
+        display_name: String,
+    },
     /// 移除指定邮箱账号并热停止其后台 `AccountActor`。
     DeleteAccount {
         /// 目标账号 ID。

@@ -13,6 +13,7 @@ Use Pigeon — a lightweight native Rust daemonized mail client — to operate m
 2. **Always use idempotency keys**: Every `send` / `reply` / `send_message` requires a deterministic `--idempotency-key` (and `bulk-send` requires `--batch-id`) so retries never double-send.
 3. **Never inspect or leak credentials**: Do **not** `cat`, print, or log `*.secret`, `api.token`, or OAuth token JSON files. When calling HTTP with `curl`, pass tokens inline inside the header expression without echoing them.
 4. **Use wire folder paths**: Folder names returned by `list_folders` include a raw IMAP wire `path` (e.g. `[Gmail]/&YkBnCZCuTvY-` for localized Gmail All Mail) and a decoded display `name`. Always pass `path` (not `name`) to `--folder` / `folder`.
+5. **Resolve mailbox remarks via `accounts` first**: Whenever the user refers to a mailbox by remark or nickname (e.g. "工作邮箱", "企业邮", "个人邮箱"), call `pigeon --json accounts` (or `list_accounts`) first and match against each account's `display_name` and `email.address` to get its `id`.
 
 ## 2. Transport Modes (Local & Remote)
 
@@ -53,15 +54,19 @@ Use `--json` for structured output and reliable parsing.
 pigeon --json ping
 pigeon --json status
 
-# List configured accounts and folders (use returned `path` as --folder)
+# List configured accounts (includes `display_name` remark!) and folders (use returned `path` as --folder)
 pigeon --json accounts
+pigeon --json rename --account <acc> --name "<remark>"
 pigeon --json folders --account <acc>
 
 # Paginate message summaries (defaults: --folder INBOX --limit 20 --offset 0)
 pigeon --json list --account <acc> --folder INBOX --limit 20 --offset 0
 
-# Read full message detail (<uid> is positional!)
+# Read full message detail (<uid> is positional! Lists attachments with `part_id`)
 pigeon --json read --account <acc> --folder INBOX <uid>
+
+# Lazily download an attachment from the mail server (zero daemon disk caching)
+pigeon --json download --account <acc> --folder INBOX <uid> --part 1 -o ./
 
 # Local SQLite FTS5 trigram search (fast, supports CJK substrings)
 pigeon --json search --account <acc> "<query>" --limit 20
@@ -85,7 +90,7 @@ pigeon --json draft --account <acc> \
   --to bob@example.com \
   --subject "Subject" \
   --body "Draft text"
-# Optional flags: --cc, --bcc, --html, --attach <path>, --folder <path>, --in-reply-to <msgid>
+# Optional flags: --cc, --bcc, --html, --attach <path> (auto-uploaded over HTTP, auto-deleted after send), --folder <path>, --in-reply-to <msgid>
 
 # Move a message (<uid> is positional!)
 pigeon --json move --account <acc> --from INBOX --to Archive <uid>
@@ -102,7 +107,7 @@ pigeon --json send --account <acc> \
   --to bob@example.com \
   --subject "Subject" \
   --body "Message text"
-# Optional flags: --cc, --bcc, --html, --attach <path>, --save-to <folder>
+# Optional flags: --cc, --bcc, --html, --attach <path> (auto-uploaded over HTTP, auto-deleted after send), --save-to <folder>
 
 # Mail merge bulk send (confirm with user first!)
 pigeon --json bulk-send --account <acc> \
@@ -119,7 +124,8 @@ Use `curl` directly when `pigeon` CLI is absent, or when you need RPC-only opera
 | Method | `params` JSON |
 | :--- | :--- |
 | `status` | *(omit `params`)* |
-| `list_accounts` | *(omit `params`)* |
+| `list_accounts` | *(omit `params` — returns `id`, `display_name`, `email`, `protocol`)* |
+| `rename_account` | `{"account":"<acc>","display_name":"<remark>"}` *(instant, no reconnect)* |
 | `list_folders` | `{"account":"<acc>"}` |
 | `list_messages` | `{"account":"<acc>","folder":"INBOX","limit":20,"offset":0}` |
 | `read_message` | `{"account":"<acc>","folder":"INBOX","uid":123}` |
@@ -136,6 +142,11 @@ Example SSE watch stream:
 curl -sN -H "Authorization: Bearer $(cat "${PIGEON_TOKEN_FILE}")" \
   "${PIGEON_URL%/}/events?account=<acc>"
 ```
+
+HTTP attachment endpoints (require `Authorization: Bearer <token>`):
+- `GET /api/attachments?account=<acc>&folder=<path>&uid=<uid>&part_id=<id>` — lazy on-demand download (add `&inline=1` for safe image/PDF preview).
+- `POST /api/attachments/upload?filename=<name>` — raw binary body (≤ 25 MB), returns `{"upload_id": "..."}` to pass in `attachments[].upload_id`; temp file is auto-deleted after send.
+- `DELETE /api/attachments/upload?upload_id=<id>` — discard an unused uploaded temp file.
 
 ## 5. Semantic Exit Codes
 

@@ -1255,10 +1255,40 @@ export default function App() {
 
   const handleUpsertAccount = async (params: Record<string, unknown>) => {
     await rpcCall(activeProfile, 'upsert_account', params);
+    const id = params.id ? String(params.id) : '';
+    if (id && prefs.accountLabels[id]) {
+      setPrefs((prev) => {
+        const nextLabels = { ...prev.accountLabels };
+        delete nextLabels[id];
+        return { ...prev, accountLabels: nextLabels };
+      });
+    }
     showToast(`${String(params.display_name || params.id)} 已保存并连接`);
     await loadBootstrap();
-    if (params.id) {
-      void loadFolders(String(params.id));
+    if (id) {
+      void loadFolders(id);
+    }
+  };
+
+  const handleRenameAccount = async (accountId: string, displayName: string) => {
+    const trimmed = displayName.trim();
+    if (!trimmed) return;
+    try {
+      const saved = await rpcCall<AccountSummary>(activeProfile, 'rename_account', {
+        account: accountId,
+        display_name: trimmed,
+      });
+      setAccounts((prev) => prev.map((a) => (a.id === accountId ? saved : a)));
+      setPrefs((prev) => {
+        if (!prev.accountLabels[accountId]) return prev;
+        const nextLabels = { ...prev.accountLabels };
+        delete nextLabels[accountId];
+        return { ...prev, accountLabels: nextLabels };
+      });
+      showToast(`已重命名为「${saved.display_name}」`);
+    } catch {
+      // 兼容旧版 Daemon：若不支持 rename_account，则回退到当前浏览器本地显示名
+      handleChangeAccountLabel(accountId, trimmed);
     }
   };
 
@@ -2376,6 +2406,7 @@ export default function App() {
           onChangePrefs={setPrefs}
           onConfigureAccount={(id) => openAccountConfig(id)}
           onAddAccount={() => openAccountConfig(null)}
+          onRenameAccount={handleRenameAccount}
           onClose={() => setShowSettingsModal(false)}
         />
       )}

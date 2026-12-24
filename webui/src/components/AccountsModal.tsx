@@ -569,9 +569,8 @@ export function AccountsModal({
       if (selectedColor) {
         onChangeAccountColor(cleanId, selectedColor);
       }
-      if (displayName.trim()) {
-        onChangeAccountLabel(cleanId, displayName.trim());
-      }
+      // 服务端 display_name 是唯一真值，清除可能残留的本地覆写
+      onChangeAccountLabel(cleanId, '');
 
       if (isEditing) {
         setSecret('');

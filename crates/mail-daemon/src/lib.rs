@@ -1748,6 +1748,32 @@ var = "PW"
         let cfg_after_clear = fs::read_to_string(&cfg_path).unwrap();
         assert!(!cfg_after_clear.contains("proxy ="));
 
+        // 通过 RenameAccount 仅改备注名（不重连、不影响凭证与代理配置）
+        let rename_rpc = send_request(
+            &sock,
+            32,
+            Request::RenameAccount {
+                account: AccountId::new("qq").unwrap(),
+                display_name: "QQ 个人备注".to_owned(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            rename_rpc.result,
+            ResponseResult::Ok {
+                data: Response::AccountSaved(ref s)
+            } if s.display_name == "QQ 个人备注"
+        ));
+        let cfg_after_rpc_rename = fs::read_to_string(&cfg_path).unwrap();
+        assert!(cfg_after_rpc_rename.contains("display_name = \"QQ 个人备注\""));
+        let list_after_rpc_rename = send_request(&sock, 33, Request::ListAccounts).await;
+        assert!(matches!(
+            list_after_rpc_rename.result,
+            ResponseResult::Ok {
+                data: Response::Accounts(ref v)
+            } if v.len() == 1 && v[0].display_name == "QQ 个人备注"
+        ));
+
         let del = send_request(
             &sock,
             4,

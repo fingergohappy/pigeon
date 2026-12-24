@@ -1186,6 +1186,10 @@ pub(crate) async fn dispatch_request(
             .await
             .map(|rows| Response::Outbox(rows.into_iter().map(record_to_outbox_item).collect())),
         req @ Request::UpsertAccount { .. } => handle_upsert_account(req, state).await,
+        Request::RenameAccount {
+            account,
+            display_name,
+        } => handle_rename_account(account, display_name, state).await,
         Request::DeleteAccount { account } => handle_delete_account(account, state).await,
         unimplemented => {
             let method = request_name(&unimplemented);
@@ -1379,6 +1383,7 @@ const fn request_name(req: &Request) -> &'static str {
         Request::SearchMessages { .. } => "search_messages",
         Request::ListOutbox { .. } => "list_outbox",
         Request::UpsertAccount { .. } => "upsert_account",
+        Request::RenameAccount { .. } => "rename_account",
         Request::DeleteAccount { .. } => "delete_account",
     }
 }
@@ -1588,6 +1593,35 @@ async fn handle_upsert_account(req: Request, state: &ServerState) -> Result<Resp
     }
     if let Ok(mut g) = state.account_configs.write() {
         g.insert(id, acc);
+    }
+    persist_accounts_to_config(state)?;
+    Ok(Response::AccountSaved(summary))
+}
+
+/// 仅更新账号显示名称 / 备注（不重建 Actor，不影响连接与凭证）。
+async fn handle_rename_account(
+    account: AccountId,
+    display_name: String,
+    state: &ServerState,
+) -> Result<Response, MailError> {
+    let trimmed = display_name.trim();
+    if trimmed.is_empty() {
+        return Err(MailError::InvalidInput {
+            field: "display_name",
+            reason: "display_name must not be empty".to_owned(),
+        });
+    }
+    let mut acc = state
+        .account_configs
+        .read()
+        .ok()
+        .and_then(|g| g.get(&account).cloned())
+        .ok_or_else(|| MailError::AccountNotFound(account.clone()))?;
+    acc.display_name = trimmed.to_owned();
+    let summary = acc.to_summary();
+    state.store.upsert_account(summary.clone()).await?;
+    if let Ok(mut g) = state.account_configs.write() {
+        g.insert(account, acc);
     }
     persist_accounts_to_config(state)?;
     Ok(Response::AccountSaved(summary))

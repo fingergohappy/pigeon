@@ -30,8 +30,17 @@ pub enum ClientCommand {
         #[arg(long)]
         account: Option<String>,
     },
-    /// 列出已配置的邮箱账号。
+    /// 列出已配置的邮箱账号（含备注 `display_name`）。
     Accounts,
+    /// 修改指定邮箱账号的显示名称 / 备注（不重启连接，同步到服务端）。
+    Rename {
+        /// 目标账号 ID。
+        #[arg(long)]
+        account: String,
+        /// 新的备注 / 显示名称。
+        #[arg(long)]
+        name: String,
+    },
     /// 列出指定账号下的所有文件夹（含 RFC 6154 特殊用途标记）。
     Folders {
         /// 目标账号 ID。
@@ -254,6 +263,13 @@ pub async fn execute(target: ClientTarget, json: bool, cmd: ClientCommand) -> Re
         }
         ClientCommand::Accounts => {
             print_response(&client.request(Request::ListAccounts).await?, json)
+        }
+        ClientCommand::Rename { account, name } => {
+            let req = Request::RenameAccount {
+                account: AccountId::new(account)?,
+                display_name: name,
+            };
+            print_response(&client.request(req).await?, json)
         }
         ClientCommand::Folders { account } => {
             let req = Request::ListFolders {
