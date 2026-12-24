@@ -7,18 +7,18 @@
 Single native binary mail engine + thin CLI + optional Mihomo-style external WebUI (`webui/` source is included in this repository):
 - **~5 MB stripped Linux binary**, **~8.7 MB RSS on macOS / ~16–19 MB RSS on Raspberry Pi (`aarch64`)**, and **0.0% idle CPU** in real-world 2-account Gmail `IDLE` testing; zero JS / Python / OpenSSL / `aws-lc-rs` runtime dependencies (pure `rustls` + `ring` + bundled SQLite WAL & FTS5).
 - `#![forbid(unsafe_code)]` across the entire workspace, with compile-time isolation between the CLI and daemon.
-- **Linux-first, macOS-ready**: local Unix Domain Socket (`0600`), remote HTTP JSON-RPC + SSE dual-stack, and ready-to-use `systemd` & `launchd` service templates.
+- **Cross-platform (`Linux`, `macOS`, `Windows`)**: local Unix Domain Socket (`0600`) on Linux/macOS, automatic loopback HTTP (`http://127.0.0.1:7878`) on Windows, remote HTTP JSON-RPC + SSE dual-stack, and ready-to-use `systemd` & `launchd` service templates.
 
 ---
 
 ## Why Pigeon?
 
 ### Built for AI Agents
-- **Millisecond Thin CLI + Structured JSON**: Every command supports `--json` and semantic exit codes (e.g., exit code `6` when the daemon is unavailable). No MCP lock-in—any agent or shell script can drive it directly.
+- **Millisecond Thin CLI + Structured JSON**: Every command supports `--json` and semantic exit codes (e.g., exit code `6` when the daemon is unavailable), including lazy attachment fetch (`pigeon download`) and remote HTTP `--attach` auto-upload. No MCP lock-in—any agent or shell script can drive it directly.
 - **Real-Time Event Stream**: `pigeon watch --json` (local Unix socket or remote SSE) streams live `IMAP IDLE` new-mail and account state events.
 - **Idempotent Two-Phase Outbox**: Sending requires an `idempotency_key` (`Queued → Sending → Sent → ArchivedInSent`), preventing duplicate sends even if archiving to `Sent` fails.
 - **Strict Credential Isolation**: Passwords, App Passwords, and OAuth2 tokens stay strictly inside the daemon (`env`, `0600` file, or shell-free `command`). Agents never touch secrets.
-- **Remote API**: Optional `[server] mode = "both" | "http"` exposes `POST /rpc`, `SSE /events`, and `GET /healthz` protected by constant-time Bearer token auth.
+- **Remote API**: Optional `[server] mode = "both" | "http"` exposes `POST /rpc`, `SSE /events`, `GET /healthz`, and streaming attachment endpoints (`/api/attachments`, `/api/attachments/upload`) protected by constant-time Bearer token auth.
 
 ### Built for Humans
 - **Mihomo-Style External WebUI** (`webui/`, Vite + React 19 + Tailwind CSS v4): Built separately into static files (`webui/dist/`) and served by the daemon at `/ui/` via `--external-ui`, adding zero frontend bloat to the backend process.
@@ -26,6 +26,8 @@ Single native binary mail engine + thin CLI + optional Mihomo-style external Web
 - **Instant Cross-Folder Reads**: SQLite body cache reuses message bodies across folders by `(account_id, message_id)` (e.g. `INBOX` ↔ `[Gmail]/All Mail`). Combined with an `IDLE` grace window and redundant `EXAMINE` elimination, cached opens take **1–2 ms**.
 - **Safe & Private Rendering**: HTML emails are sanitized with `DOMPurify`, blocking remote tracking images by default (with one-click reveal, vertical searchable trusted-sender allowlist, and global toggle).
 - **Complete Drafts Workflow**: Save incomplete drafts without recipients or subject, 2.5s debounced auto-save, in-place `replace_uid` updates (no duplicate drafts), auto-cleanup on send, and one-click discard.
+- **Lazy Attachments & Zero Disk Bloat**: Incoming attachments are fetched on demand (download or safe inline preview for images/PDF) with zero SQLite attachment caching; compose uploads (click or drag-and-drop, up to 25 MB) stream to a temp dir and auto-delete right after sending (with periodic orphan cleanup).
+- **Per-Account Proxy & Quick Presets**: Optional per-account `socks5h://` / `socks5://` / `http://` proxy lets you route specific mailboxes (e.g. Gmail) through a proxy while keeping domestic or enterprise accounts direct. Includes an **Alibaba Enterprise Mail** preset and instant display-name edits without reconnecting.
 - **Ergonomic UI, Auto-Reconnect & Notifications**: Light / Dark / System themes, 4-tab Settings (`Appearance / Accounts / Notifications / Privacy`), self-healing SSE (exponential backoff reconnect, wake-up catch-up sync, and liveness watchdog), new-mail alerts (Web Audio chime, `(N) Pigeon` tab unread count, favicon badge dot, and OS desktop notifications on HTTPS/`localhost`), keyboard shortcuts (`C`, `/`, `J`/`K`, `R`), responsive mobile layout, and `#token=...&name=...` URL fragment auto-configuration.
 
 ---
@@ -33,12 +35,12 @@ Single native binary mail engine + thin CLI + optional Mihomo-style external Web
 ## Protocols, Auth & Search
 
 - **Protocols & Authentication**
-  - **IMAP / SMTP** (App Passwords, pure `rustls` implicit TLS / STARTTLS)
+  - **IMAP / SMTP** (App Passwords, pure `rustls` implicit TLS / STARTTLS, native per-account `HTTP CONNECT` & `SOCKS5` proxy tunneling with remote DNS `ATYP=0x03`)
   - **OAuth2 (`XOAUTH2` + automatic `refresh_token` renewal)**: Google (Gmail / Workspace) and Microsoft (Outlook / Hotmail / Microsoft 365)
   - **Native HTTP API Backends**: **Gmail REST API v1**, **Microsoft Graph API v1.0**, and **JMAP (RFC 8620/8621)**
 - **Mail Capabilities**
   - RFC 6154 `SPECIAL-USE` folder discovery (`\Drafts`, `\Sent`, `\All`, `\Trash`, etc.) with IMAP Modified `UTF-7` folder decoding
-  - Standard `\Draft \Seen` drafts, threaded replies (`Message-ID` / `In-Reply-To` / `References` / Reply-All), rate-limited Mail Merge, `--save-to` archiving, moving, and `\Seen` / `\Flagged` flag updates
+  - Standard `\Draft \Seen` drafts, threaded replies (`Message-ID` / `In-Reply-To` / `References` / Reply-All), lazy on-demand attachment downloads & auto-cleaned streaming uploads, rate-limited Mail Merge, `--save-to` archiving, moving, and `\Seen` / `\Flagged` flag updates
 - **Dual-Mode Search**
   - **Local**: SQLite `FTS5` with the `trigram` tokenizer (supports arbitrary CJK substring search) plus a 1–2 char `LIKE` fallback
   - **Remote**: IMAP `UID SEARCH` (automatic `X-GM-RAW` & `LITERAL+` on Gmail), Gmail API, JMAP, and Microsoft Graph
@@ -72,17 +74,17 @@ Single native binary mail engine + thin CLI + optional Mihomo-style external Web
 
 | Path | Responsibility |
 | :--- | :--- |
-| `crates/mail-core` | Domain models, validated newtypes (`AccountId`, `MessageUid`, `FolderPath`), redacted `SecretValue`, and `MailBackend` / `MailSender` / `SecretStore` traits |
+| `crates/mail-core` | Domain models, validated newtypes (`AccountId`, `MessageUid`, `FolderPath`), redacted `SecretValue`, pure-Tokio `HTTP CONNECT` / `SOCKS5` proxy dialer, and `MailBackend` / `MailSender` / `SecretStore` traits |
 | `crates/mail-protocol` | Compile-time shared typed RPC & event envelopes (NDJSON / HTTP JSON-RPC) |
 | `crates/mail-store` | SQLite WAL, transactional migrations, FTS5 `trigram` search, cross-folder body cache reuse, and idempotent Outbox state machine (dedicated OS thread) |
-| `crates/mail-imap` | Pure `rustls` async IMAP client, gracefully interruptible `IDLE` session reuse, RFC 6154, Modified `UTF-7`, MIME draft builder/parser, and `X-GM-RAW` search |
-| `crates/mail-smtp` | Pure `rustls` async SMTP sender (`lettre` 465/587), threaded reply builder, and Mail Merge |
+| `crates/mail-imap` | Pure `rustls` async IMAP client (with optional proxy), gracefully interruptible `IDLE` session reuse, lazy attachment extraction, RFC 6154, Modified `UTF-7`, MIME draft builder/parser, and `X-GM-RAW` search |
+| `crates/mail-smtp` | Pure `rustls` async SMTP sender (`lettre` 465/587, proxied Implicit TLS / STARTTLS / Plaintext), threaded reply builder, and Mail Merge |
 | `crates/mail-oauth` | Google / Microsoft OAuth2, pure-Rust PKCE (`S256`), `XOAUTH2` SASL, and `0600` token auto-refresh |
 | `crates/mail-gmail` | Native Gmail REST API v1 backend and sender |
 | `crates/mail-graph` | Native Microsoft Graph REST API v1.0 backend and sender |
 | `crates/mail-jmap` | Native JMAP (RFC 8620/8621) backend and sender |
-| `crates/mail-daemon` | Daemon engine: Actor-per-Account, Outbox Worker, isolated secret store, Unix/HTTP/SSE dual-stack, hot account config RPCs, and `external_ui` static hosting |
-| `crates/mail-cli` | Thin CLI client (zero dependency on `mail-daemon`) with `--json` and transparent local/remote mode |
+| `crates/mail-daemon` | Daemon engine: Actor-per-Account, Outbox Worker, isolated secret store, Unix/HTTP/SSE dual-stack, lazy attachment download & auto-cleaned temp uploads, hot account config RPCs, and `external_ui` static hosting |
+| `crates/mail-cli` | Thin CLI client (zero dependency on `mail-daemon`) with `--json`, `download`, remote HTTP `--attach` auto-upload, and transparent local/remote mode |
 | `crates/pigeon` | Single binary entrypoint (`pigeon daemon` and `pigeon <cmd>`) |
 | `webui/` | Optional Mihomo-style external WebUI (Vite + React 19 + Tailwind CSS v4 + `DOMPurify`; build output `webui/dist/` is gitignored) |
 | `deploy/` | Background service templates: `pigeon.service` (Linux `systemd`) and `com.pigeon.daemon.plist` (macOS `launchd`) |
@@ -106,6 +108,15 @@ chmod 755 ~/.local/bin/pigeon.new
 mv -f ~/.local/bin/pigeon.new ~/.local/bin/pigeon
 ```
 
+On **Windows** (extract `pigeon-windows-amd64.zip` and `pigeon-webui.tar.gz` from Releases):
+
+```powershell
+# Automatically falls back to loopback HTTP (http://127.0.0.1:7878) when Unix sockets are unavailable
+.\pigeon.exe daemon --external-ui .\webui
+# In another terminal, CLI commands automatically connect over http://127.0.0.1:7878
+.\pigeon.exe --json status
+```
+
 ### 2. Configure an Account (No Plaintext Secrets)
 
 Config discovery order: `$PIGEON_CONFIG` → `$XDG_CONFIG_HOME/pigeon/config.toml` → `~/.pigeon/config.toml`.
@@ -115,6 +126,8 @@ Config discovery order: `$PIGEON_CONFIG` → `$XDG_CONFIG_HOME/pigeon/config.tom
 id = "work"
 display_name = "Work Mail"
 email = { name = "Alice", address = "alice@example.com" }
+# Optional per-account proxy (http://, socks5://, or socks5h:// with remote DNS); omit for direct connection
+# proxy = "socks5h://127.0.0.1:7890"
 
 [accounts.imap]
 host = "imap.example.com"
@@ -149,8 +162,9 @@ pigeon --json accounts
 pigeon --json folders --account work
 pigeon --json list --account work --folder INBOX --limit 20
 pigeon --json read --account work --folder INBOX 1
+pigeon --json download --account work --folder INBOX 1 --part 1 -o ./
 pigeon --json draft --account work --to bob@example.com --subject "Hello" --body "Draft body"
-pigeon --json send --account work --idempotency-key "req-001" --to bob@example.com --subject "Hi" --body "Hello"
+pigeon --json send --account work --idempotency-key "req-001" --to bob@example.com --subject "Hi" --body "Hello" # add --attach file.pdf (auto-uploaded in HTTP mode)
 pigeon --json search --account work "keyword" --limit 20
 pigeon --json search --account gmail --remote "from:github after:2026/01/01" --limit 10
 pigeon --json move --account work --from INBOX --to Archive 1
