@@ -250,6 +250,9 @@ pub enum Request {
         /// 启动时是否自动同步最近收件箱。
         #[serde(default)]
         sync_on_start: Option<bool>,
+        /// 可选单账号代理 URL（支持 `http://` / `socks5://` / `socks5h://`；传空串可清除，省略则保持原值）。
+        #[serde(default)]
+        proxy: Option<String>,
     },
     /// 移除指定邮箱账号并热停止其后台 `AccountActor`。
     DeleteAccount {

@@ -100,6 +100,20 @@ const PRESETS: Preset[] = [
     secretHint: '在网易邮箱网页版 → 设置 → POP3/SMTP/IMAP → 开启 IMAP 并生成授权密码。',
   },
   {
+    key: 'aliyun-qiye',
+    label: '阿里企业邮箱',
+    protocol: 'imap_smtp',
+    imapHost: 'imap.qiye.aliyun.com',
+    imapPort: 993,
+    imapTls: true,
+    smtpHost: 'smtp.qiye.aliyun.com',
+    smtpPort: 465,
+    smtpSecurity: 'implicit_tls',
+    jmapUrl: '',
+    secretLabel: '客户端授权密码 / 邮箱密码',
+    secretHint: '使用阿里企业邮箱完整地址与密码（如已开启安全登录，请在网页版生成第三方客户端密码）。',
+  },
+  {
     key: 'outlook',
     label: 'Outlook',
     protocol: 'imap_smtp',
@@ -174,6 +188,9 @@ function detectPresetForAccount(acc: AccountSummary): string | null {
   if (hint.includes('outlook') || hint.includes('hotmail') || hint.includes('office365')) {
     return 'outlook';
   }
+  if (hint.includes('aliyun') || hint.includes('qiye') || hint.includes('阿里')) {
+    return 'aliyun-qiye';
+  }
   if (hint.includes('fastmail')) return 'fastmail';
   return null;
 }
@@ -211,6 +228,7 @@ function resolveAccountInitState(
         smtpSecurity: saved.smtpSecurity,
         jmapUrl: saved.jmapUrl,
         syncOnStart: saved.syncOnStart,
+        proxy: saved.proxy ?? '',
         selectedColor: getAccountTone(acc.id, accountColors).key as AccountColorKey | null,
       };
     }
@@ -235,6 +253,7 @@ function resolveAccountInitState(
       smtpSecurity: preset.smtpSecurity,
       jmapUrl: preset.jmapUrl,
       syncOnStart: true,
+      proxy: '',
       selectedColor: getAccountTone(acc.id, accountColors).key as AccountColorKey | null,
     };
   }
@@ -258,6 +277,7 @@ function resolveAccountInitState(
     smtpSecurity: preset.smtpSecurity,
     jmapUrl: preset.jmapUrl,
     syncOnStart: true,
+    proxy: '',
     selectedColor: null as AccountColorKey | null,
   };
 }
@@ -336,6 +356,7 @@ export function AccountsModal({
   const smtpPortId = useId();
   const smtpSecId = useId();
   const jmapUrlId = useId();
+  const proxyId = useId();
   const secretId = useId();
 
   const initialAccount = initialAccountId
@@ -372,6 +393,8 @@ export function AccountsModal({
     initState.selectedColor,
   );
   const [syncOnStart, setSyncOnStart] = useState(initState.syncOnStart);
+  const [proxy, setProxy] = useState(initState.proxy);
+  const [proxyTouched, setProxyTouched] = useState(false);
 
   const [busy, setBusy] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -425,6 +448,8 @@ export function AccountsModal({
     setSmtpSecurity(next.smtpSecurity);
     setJmapUrl(next.jmapUrl);
     setSyncOnStart(true);
+    setProxy('');
+    setProxyTouched(false);
     setSecret('');
     setSelectedColor(null);
     setShowSecret(false);
@@ -452,6 +477,8 @@ export function AccountsModal({
     setSmtpSecurity(next.smtpSecurity);
     setJmapUrl(next.jmapUrl);
     setSyncOnStart(next.syncOnStart);
+    setProxy(next.proxy);
+    setProxyTouched(false);
     setSecret('');
     setSelectedColor(next.selectedColor);
     setShowSecret(false);
@@ -499,7 +526,7 @@ export function AccountsModal({
 
     setBusy(true);
     try {
-      await onUpsert({
+      const payload: Record<string, unknown> = {
         id: cleanId,
         display_name: cleanDisplayName,
         email: {
@@ -516,9 +543,14 @@ export function AccountsModal({
         jmap_server_url: protocol === 'jmap' ? jmapUrl.trim() : null,
         secret: secret.trim() || null,
         sync_on_start: syncOnStart,
-      });
+      };
+      if (!isEditing || proxyTouched) {
+        payload.proxy = proxy.trim();
+      }
+      await onUpsert(payload);
 
       if (protocol === 'imap_smtp' || protocol === 'jmap') {
+        const prevSaved = loadAccountServers()[cleanId];
         saveAccountServer(cleanId, {
           presetKey,
           protocol,
@@ -530,6 +562,7 @@ export function AccountsModal({
           smtpSecurity,
           jmapUrl: jmapUrl.trim(),
           syncOnStart,
+          proxy: !isEditing || proxyTouched ? proxy.trim() : prevSaved?.proxy,
         });
       }
 
@@ -1218,6 +1251,30 @@ export function AccountsModal({
                         placeholder="https://api.fastmail.com"
                         className={`${INPUT_CLS} font-mono`}
                       />
+                    </div>
+                  )}
+
+                  {protocol === 'imap_smtp' && (
+                    <div>
+                      <label
+                        htmlFor={proxyId}
+                        className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
+                      >
+                        网络代理（可选）
+                      </label>
+                      <input
+                        id={proxyId}
+                        value={proxy}
+                        onChange={(e) => {
+                          setProxy(e.target.value);
+                          setProxyTouched(true);
+                        }}
+                        placeholder="socks5h://100.68.137.116:7895 或 http://127.0.0.1:7890"
+                        className={`${INPUT_CLS} font-mono`}
+                      />
+                      <p className="mt-1 text-[10.5px] leading-relaxed text-[var(--text-muted)]">
+                        留空直连；支持 socks5h:// / socks5:// / http://（域名由代理远端解析），仅该邮箱收发流量走代理。
+                      </p>
                     </div>
                   )}
 

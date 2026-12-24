@@ -1,6 +1,6 @@
 //! SMTP 连接与认证配置。
 
-use mail_core::{EmailAddress, SecretValue};
+use mail_core::{EmailAddress, ProxyConfig, SecretValue};
 use serde::{Deserialize, Serialize};
 
 /// SMTP 传输安全模式。
@@ -45,6 +45,8 @@ pub struct SmtpConfig {
     pub rate_limit_ms: u64,
     /// 连接超时秒数。
     pub connect_timeout_secs: u64,
+    /// 可选单账号代理配置（支持 `http://` / `socks5://` / `socks5h://`）。
+    pub proxy: Option<ProxyConfig>,
 }
 
 impl SmtpConfig {
@@ -64,6 +66,7 @@ impl SmtpConfig {
             auth_method: SmtpAuthMethod::Password,
             rate_limit_ms: 1000,
             connect_timeout_secs: 15,
+            proxy: None,
         }
     }
 }

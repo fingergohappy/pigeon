@@ -3,6 +3,7 @@
 pub mod error;
 pub mod ids;
 pub mod model;
+pub mod proxy;
 pub mod traits;
 
 pub use error::MailError;
@@ -15,6 +16,9 @@ pub use model::{
     MessageDetail, MessageFlag, MessageSummary, OutboxStatus, OutgoingMessage, ProtocolKind,
     SpecialUse, SyncCursor, SyncReport,
 };
+#[cfg(feature = "tokio")]
+pub use proxy::connect_tcp_maybe_proxy;
+pub use proxy::{ProxyConfig, ProxyScheme};
 pub use traits::{AccessTokenProvider, MailBackend, MailSender, SecretStore};
 
 #[cfg(test)]

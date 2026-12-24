@@ -350,6 +350,7 @@ export interface AccountServerDraft {
   smtpSecurity: 'implicit_tls' | 'start_tls' | 'plaintext';
   jmapUrl: string;
   syncOnStart: boolean;
+  proxy?: string;
 }
 
 export function loadAccountServers(): Record<string, AccountServerDraft> {
@@ -378,6 +379,7 @@ export function loadAccountServers(): Record<string, AccountServerDraft> {
         smtpSecurity: sec,
         jmapUrl: typeof item.jmapUrl === 'string' ? item.jmapUrl : '',
         syncOnStart: typeof item.syncOnStart === 'boolean' ? item.syncOnStart : true,
+        proxy: typeof item.proxy === 'string' ? item.proxy : undefined,
       };
     }
     return out;

@@ -1603,6 +1603,35 @@ var = "PW"
         };
         let handle = start(cfg).await.unwrap();
 
+        // 0. 非法代理 URL 应被拒绝（INVALID_INPUT）
+        let bad_proxy = send_request(
+            &sock,
+            0,
+            Request::UpsertAccount {
+                id: AccountId::new("qq").unwrap(),
+                display_name: "QQ Mail".to_owned(),
+                email: EmailAddress::address_only("alice@qq.com").unwrap(),
+                protocol: ProtocolKind::ImapSmtp,
+                imap_host: Some("imap.qq.com".to_owned()),
+                imap_port: Some(993),
+                imap_tls: Some(true),
+                imap_username: None,
+                smtp_host: Some("smtp.qq.com".to_owned()),
+                smtp_port: Some(465),
+                smtp_security: Some("implicit_tls".to_owned()),
+                smtp_username: None,
+                jmap_server_url: None,
+                secret: Some("super-secret-qq-auth-code".to_owned()),
+                sync_on_start: Some(false),
+                proxy: Some("https://127.0.0.1:7890".to_owned()),
+            },
+        )
+        .await;
+        assert!(matches!(
+            bad_proxy.result,
+            ResponseResult::Err { ref error } if error.code == "INVALID_INPUT"
+        ));
+
         let saved = send_request(
             &sock,
             1,
@@ -1622,6 +1651,7 @@ var = "PW"
                 jmap_server_url: None,
                 secret: Some("super-secret-qq-auth-code".to_owned()),
                 sync_on_start: Some(false),
+                proxy: Some("socks5h://127.0.0.1:7890".to_owned()),
             },
         )
         .await;
@@ -1642,8 +1672,9 @@ var = "PW"
         assert!(!cfg_text.contains("super-secret-qq-auth-code"));
         assert!(cfg_text.contains("[client]"));
         assert!(cfg_text.contains("qq.secret"));
+        assert!(cfg_text.contains("proxy = \"socks5h://127.0.0.1:7890\""));
 
-        // 仅修改显示名称（未改连接参数与密码）：应原地更新 SQLite 与 config.toml，不重建/重启 Actor。
+        // 仅修改显示名称（未改连接参数、代理与密码）：应原地更新 SQLite 与 config.toml，保留原代理且不重启 Actor。
         let renamed = send_request(
             &sock,
             2,
@@ -1663,6 +1694,7 @@ var = "PW"
                 jmap_server_url: None,
                 secret: None,
                 sync_on_start: Some(false),
+                proxy: None,
             },
         )
         .await;
@@ -1674,6 +1706,7 @@ var = "PW"
         ));
         let cfg_after_rename = fs::read_to_string(&cfg_path).unwrap();
         assert!(cfg_after_rename.contains("display_name = \"QQ 工作\""));
+        assert!(cfg_after_rename.contains("proxy = \"socks5h://127.0.0.1:7890\""));
         let list_after_rename = send_request(&sock, 3, Request::ListAccounts).await;
         assert!(matches!(
             list_after_rename.result,
@@ -1681,6 +1714,39 @@ var = "PW"
                 data: Response::Accounts(ref v)
             } if v.len() == 1 && v[0].display_name == "QQ 工作"
         ));
+
+        // 显式传空串清除代理
+        let cleared = send_request(
+            &sock,
+            31,
+            Request::UpsertAccount {
+                id: AccountId::new("qq").unwrap(),
+                display_name: "QQ 工作".to_owned(),
+                email: EmailAddress::address_only("alice@qq.com").unwrap(),
+                protocol: ProtocolKind::ImapSmtp,
+                imap_host: Some("imap.qq.com".to_owned()),
+                imap_port: Some(993),
+                imap_tls: Some(true),
+                imap_username: None,
+                smtp_host: Some("smtp.qq.com".to_owned()),
+                smtp_port: Some(465),
+                smtp_security: Some("implicit_tls".to_owned()),
+                smtp_username: None,
+                jmap_server_url: None,
+                secret: None,
+                sync_on_start: Some(false),
+                proxy: Some(String::new()),
+            },
+        )
+        .await;
+        assert!(matches!(
+            cleared.result,
+            ResponseResult::Ok {
+                data: Response::AccountSaved(_)
+            }
+        ));
+        let cfg_after_clear = fs::read_to_string(&cfg_path).unwrap();
+        assert!(!cfg_after_clear.contains("proxy ="));
 
         let del = send_request(
             &sock,

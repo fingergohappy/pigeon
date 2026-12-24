@@ -172,14 +172,13 @@ impl ImapBackend {
         let addr = format!("{}:{}", self.config.host, self.config.port);
         let timeout = Duration::from_secs(self.config.connect_timeout_secs);
 
-        let tcp = tokio::time::timeout(timeout, TcpStream::connect(&addr))
-            .await
-            .map_err(|_| MailError::ConnectionFailed {
-                reason: format!("imap connect timeout to `{addr}`"),
-            })?
-            .map_err(|err| MailError::ConnectionFailed {
-                reason: format!("imap tcp connect to `{addr}` failed: {err}"),
-            })?;
+        let tcp = mail_core::connect_tcp_maybe_proxy(
+            &self.config.host,
+            self.config.port,
+            self.config.proxy.as_ref(),
+            timeout,
+        )
+        .await?;
 
         match self.config.security {
             ImapSecurity::Tls => {

@@ -156,6 +156,7 @@ mod tests {
             auth_method: SmtpAuthMethod::XOAuth2,
             rate_limit_ms: 0,
             connect_timeout_secs: 5,
+            proxy: None,
         };
         let sender = SmtpSender::new_with_xoauth2_provider(cfg, provider);
         assert_eq!(sender.resolve_token().await.unwrap().expose(), "tok-1");

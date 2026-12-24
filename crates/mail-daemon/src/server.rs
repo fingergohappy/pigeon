@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use mail_core::{AccountId, MailError, ProtocolKind, SecretStore, SecretValue};
+use mail_core::{AccountId, MailError, ProtocolKind, ProxyConfig, SecretStore, SecretValue};
 use mail_gmail::{GmailBackend, GmailConfig};
 use mail_graph::{GraphBackend, GraphConfig};
 use mail_imap::ImapBackend;
@@ -334,12 +334,14 @@ fn build_imap_smtp_account(
     acc: &AccountConfig,
     secret_store: &MultiBackendSecretStore,
 ) -> Result<(ImapBackend, Option<AccountSenderEntry>), MailError> {
-    let imap_cfg = acc
+    let proxy = acc.parsed_proxy()?;
+    let mut imap_cfg = acc
         .to_imap_config()
         .ok_or_else(|| MailError::InvalidInput {
             field: "accounts.imap",
             reason: format!("account `{}` requires [accounts.imap]", acc.id),
         })?;
+    imap_cfg.proxy.clone_from(&proxy);
     if let SecretSourceConfig::OAuth2 {
         provider,
         client_id,
@@ -353,14 +355,17 @@ fn build_imap_smtp_account(
             token_file.clone(),
             oauth,
         ));
-        let sender_entry = acc.to_smtp_config(SmtpAuthMethod::XOAuth2).map(|smtp_cfg| {
-            let rate_limit = Duration::from_millis(smtp_cfg.rate_limit_ms);
-            let sender = Arc::new(SmtpSender::new_with_xoauth2_provider(
-                smtp_cfg,
-                token_provider.clone(),
-            ));
-            AccountSenderEntry { sender, rate_limit }
-        });
+        let sender_entry = acc
+            .to_smtp_config(SmtpAuthMethod::XOAuth2)
+            .map(|mut smtp_cfg| {
+                smtp_cfg.proxy.clone_from(&proxy);
+                let rate_limit = Duration::from_millis(smtp_cfg.rate_limit_ms);
+                let sender = Arc::new(SmtpSender::new_with_xoauth2_provider(
+                    smtp_cfg,
+                    token_provider.clone(),
+                ));
+                AccountSenderEntry { sender, rate_limit }
+            });
         let backend =
             ImapBackend::new_with_xoauth2_provider(acc.id.clone(), imap_cfg, token_provider);
         return Ok((backend, sender_entry));
@@ -374,7 +379,8 @@ fn build_imap_smtp_account(
         })?;
     let sender_entry = acc
         .to_smtp_config(SmtpAuthMethod::Password)
-        .map(|smtp_cfg| {
+        .map(|mut smtp_cfg| {
+            smtp_cfg.proxy.clone_from(&proxy);
             let rate_limit = Duration::from_millis(smtp_cfg.rate_limit_ms);
             let sender = Arc::new(SmtpSender::new(smtp_cfg, secret.clone()));
             AccountSenderEntry { sender, rate_limit }
@@ -1396,6 +1402,7 @@ async fn handle_upsert_account(req: Request, state: &ServerState) -> Result<Resp
         jmap_server_url,
         secret,
         sync_on_start,
+        proxy,
     } = req
     else {
         return Err(MailError::Internal("expected UpsertAccount".to_owned()));
@@ -1490,6 +1497,19 @@ async fn handle_upsert_account(req: Request, state: &ServerState) -> Result<Resp
             server_url: url.to_owned(),
         });
 
+    let resolved_proxy = match proxy.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let _ = ProxyConfig::parse(trimmed)?;
+                Some(trimmed.to_owned())
+            }
+        }
+        None => existing.as_ref().and_then(|a| a.proxy.clone()),
+    };
+
     let acc = AccountConfig {
         id: id.clone(),
         display_name: if display_name.trim().is_empty() {
@@ -1503,12 +1523,13 @@ async fn handle_upsert_account(req: Request, state: &ServerState) -> Result<Resp
         smtp,
         jmap,
         sync_on_start: sync_on_start.unwrap_or(true),
+        proxy: resolved_proxy,
         secret: secret_source,
     };
 
     let summary = acc.to_summary();
 
-    // 若仅修改显示名称等非连接参数（且凭证未变更、Actor 在线），直接更新元数据避免触发重连与全量同步。
+    // 若仅修改显示名称等非连接参数（且凭证与代理未变更、Actor 在线），直接更新元数据避免触发重连与全量同步。
     let connection_unchanged = !secret_updated
         && state.actors.get(&id).is_some()
         && existing.as_ref().is_some_and(|old| {
@@ -1517,6 +1538,7 @@ async fn handle_upsert_account(req: Request, state: &ServerState) -> Result<Resp
                 && old.imap == acc.imap
                 && old.smtp == acc.smtp
                 && old.jmap == acc.jmap
+                && old.proxy == acc.proxy
         });
     if connection_unchanged {
         state.store.upsert_account(summary.clone()).await?;

@@ -1,6 +1,6 @@
 //! IMAP 连接配置。
 
-use mail_core::EmailAddress;
+use mail_core::{EmailAddress, ProxyConfig};
 
 /// IMAP 传输安全模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -27,6 +27,8 @@ pub struct ImapConfig {
     pub security: ImapSecurity,
     /// 建连/握手超时时间（秒）。
     pub connect_timeout_secs: u64,
+    /// 可选单账号代理配置（支持 `http://` / `socks5://` / `socks5h://`）。
+    pub proxy: Option<ProxyConfig>,
 }
 
 impl ImapConfig {
@@ -40,6 +42,7 @@ impl ImapConfig {
             email,
             security: ImapSecurity::Tls,
             connect_timeout_secs: 15,
+            proxy: None,
         }
     }
 }

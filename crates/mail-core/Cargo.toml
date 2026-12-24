@@ -11,3 +11,4 @@ workspace = true
 serde.workspace = true
 thiserror.workspace = true
 time.workspace = true
+tokio = { workspace = true, optional = true }

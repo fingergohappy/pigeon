@@ -11,12 +11,19 @@ use lettre::message::{
     Attachment, Mailbox, MessageBuilder, MultiPart, SinglePart, header::ContentType,
 };
 use lettre::transport::smtp::authentication::{Credentials, Mechanism};
-use lettre::transport::smtp::client::Tls;
+use lettre::transport::smtp::client::{AsyncSmtpConnection, AsyncTokioStream, Tls, TlsParameters};
+use lettre::transport::smtp::extension::ClientId;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use mail_core::{
     AccessTokenProvider, AttachmentInput, EmailAddress, MailError, MailSender, OutgoingMessage,
-    SecretValue,
+    SecretValue, connect_tcp_maybe_proxy,
 };
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, RootCertStore};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 use tracing::info;
 
 use crate::config::{SmtpAuthMethod, SmtpConfig};
@@ -120,6 +127,155 @@ impl SmtpSender {
 
         Ok(builder.build())
     }
+
+    /// 经由 `HTTP CONNECT` / `SOCKS5` 代理隧道发送邮件（支持 Implicit TLS / STARTTLS / Plaintext）。
+    async fn send_via_proxy(
+        &self,
+        email: &Message,
+        raw_bytes: &[u8],
+        token: &str,
+    ) -> Result<(), MailError> {
+        let timeout = Duration::from_secs(self.config.connect_timeout_secs);
+        let tcp = connect_tcp_maybe_proxy(
+            &self.config.host,
+            self.config.port,
+            self.config.proxy.as_ref(),
+            timeout,
+        )
+        .await?;
+
+        let hello = ClientId::default();
+        let mut conn = tokio::time::timeout(timeout, async {
+            match self.config.security {
+                crate::config::SmtpSecurity::ImplicitTls => {
+                    let tls_cfg = build_smtp_tls_config();
+                    let connector = TlsConnector::from(tls_cfg);
+                    let server_name =
+                        ServerName::try_from(self.config.host.clone()).map_err(|err| {
+                            MailError::InvalidInput {
+                                field: "smtp.host",
+                                reason: format!(
+                                    "invalid TLS server name `{}`: {err}",
+                                    self.config.host
+                                ),
+                            }
+                        })?;
+                    let tls = connector.connect(server_name, tcp).await.map_err(|err| {
+                        MailError::ConnectionFailed {
+                            reason: format!("smtp TLS handshake over proxy failed: {err}"),
+                        }
+                    })?;
+                    AsyncSmtpConnection::connect_with_transport(
+                        Box::new(ProxiedTlsStream(tls)),
+                        &hello,
+                    )
+                    .await
+                    .map_err(|err| smtp_err("init proxied implicit TLS connection", err))
+                }
+                crate::config::SmtpSecurity::StartTls => {
+                    let mut c = AsyncSmtpConnection::connect_with_transport(Box::new(tcp), &hello)
+                        .await
+                        .map_err(|err| smtp_err("init proxied STARTTLS connection", err))?;
+                    let params = TlsParameters::new(self.config.host.clone())
+                        .map_err(|err| smtp_err("init STARTTLS TLS parameters", err))?;
+                    c.starttls(params, &hello)
+                        .await
+                        .map_err(|err| smtp_err("STARTTLS upgrade over proxy", err))?;
+                    Ok(c)
+                }
+                crate::config::SmtpSecurity::Plaintext => {
+                    AsyncSmtpConnection::connect_with_transport(Box::new(tcp), &hello)
+                        .await
+                        .map_err(|err| smtp_err("init proxied plaintext connection", err))
+                }
+            }
+        })
+        .await
+        .map_err(|_| MailError::ConnectionFailed {
+            reason: format!(
+                "smtp handshake timeout over proxy to `{}:{}`",
+                self.config.host, self.config.port
+            ),
+        })??;
+
+        let creds = Credentials::new(self.config.username.clone(), token.to_owned());
+        let mechanisms: &[Mechanism] = match self.config.auth_method {
+            SmtpAuthMethod::Password => &[Mechanism::Plain, Mechanism::Login],
+            SmtpAuthMethod::XOAuth2 => &[Mechanism::Xoauth2],
+        };
+        tokio::time::timeout(timeout, conn.auth(mechanisms, &creds))
+            .await
+            .map_err(|_| MailError::ConnectionFailed {
+                reason: "smtp auth timeout over proxy".to_owned(),
+            })?
+            .map_err(|err| smtp_err("smtp auth over proxy", err))?;
+
+        tokio::time::timeout(timeout, conn.send(email.envelope(), raw_bytes))
+            .await
+            .map_err(|_| MailError::ConnectionFailed {
+                reason: "smtp send timeout over proxy".to_owned(),
+            })?
+            .map_err(|err| smtp_err("send email over proxy", err))?;
+
+        let _ = tokio::time::timeout(Duration::from_secs(5), conn.quit()).await;
+        Ok(())
+    }
+}
+
+/// 适配 `tokio_rustls::client::TlsStream<TcpStream>` 给 `lettre::AsyncTokioStream`。
+#[derive(Debug)]
+struct ProxiedTlsStream(TlsStream<TcpStream>);
+
+impl AsyncRead for ProxiedTlsStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for ProxiedTlsStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+impl AsyncTokioStream for ProxiedTlsStream {
+    fn peer_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        self.0.get_ref().0.peer_addr()
+    }
+}
+
+/// 构建纯 `rustls` + `webpki-roots` TLS 客户端配置。
+fn build_smtp_tls_config() -> Arc<ClientConfig> {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[allow(deprecated)]
+    let cfg = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Arc::new(cfg)
 }
 
 impl MailSender for SmtpSender {
@@ -127,8 +283,15 @@ impl MailSender for SmtpSender {
         let email = build_lettre_message(&self.config.email, message)?;
         let raw_bytes = email.formatted();
         let token = self.resolve_token().await?;
-        let transport = self.build_transport(token.expose())?;
 
+        if self.config.proxy.is_some() {
+            self.send_via_proxy(&email, &raw_bytes, token.expose())
+                .await?;
+            info!(host = %self.config.host, "smtp message sent via proxy");
+            return Ok(raw_bytes);
+        }
+
+        let transport = self.build_transport(token.expose())?;
         transport
             .send(email)
             .await

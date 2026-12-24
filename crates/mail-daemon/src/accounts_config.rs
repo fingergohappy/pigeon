@@ -7,7 +7,9 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use mail_core::{AccountId, AccountSummary, EmailAddress, MailError, ProtocolKind, SecretValue};
+use mail_core::{
+    AccountId, AccountSummary, EmailAddress, MailError, ProtocolKind, ProxyConfig, SecretValue,
+};
 use mail_imap::{ImapConfig, ImapSecurity};
 use mail_oauth::OAuthProvider;
 use mail_smtp::{SmtpAuthMethod, SmtpConfig, SmtpSecurity};
@@ -111,6 +113,9 @@ pub struct AccountConfig {
     /// 启动 Daemon 时是否自动拉取目录与收件箱最近邮件写入本地缓存（设为 `false` 可实现零启动缓存纯远程搜索）。
     #[serde(default = "default_true")]
     pub sync_on_start: bool,
+    /// 可选单账号代理 URL（支持 `http://` / `socks5://` / `socks5h://`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
     /// 跨平台凭证来源描述（无明文密码）。
     pub secret: SecretSourceConfig,
 }
@@ -134,6 +139,19 @@ impl AccountConfig {
         }
     }
 
+    /// 解析可选的单账号代理配置（留空或全空白视为直连 `Ok(None)`）。
+    pub fn parsed_proxy(&self) -> Result<Option<ProxyConfig>, MailError> {
+        match self
+            .proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => Ok(None),
+            Some(raw) => ProxyConfig::parse(raw).map(Some),
+        }
+    }
+
     /// 转为 `mail-imap` 所需的 [`ImapConfig`]（若未配置 `[accounts.imap]` 则返回 `None`）。
     #[must_use]
     pub fn to_imap_config(&self) -> Option<ImapConfig> {
@@ -153,6 +171,7 @@ impl AccountConfig {
                 ImapSecurity::Plaintext
             },
             connect_timeout_secs: imap.connect_timeout_secs,
+            proxy: self.parsed_proxy().ok().flatten(),
         })
     }
 
@@ -173,6 +192,7 @@ impl AccountConfig {
             auth_method,
             rate_limit_ms: smtp.rate_limit_ms,
             connect_timeout_secs: smtp.connect_timeout_secs,
+            proxy: self.parsed_proxy().ok().flatten(),
         })
     }
 }

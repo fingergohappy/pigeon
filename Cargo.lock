@@ -1033,7 +1033,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "mail-cli"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "clap",
  "mail-core",
@@ -1051,16 +1051,17 @@ dependencies = [
 
 [[package]]
 name = "mail-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
  "time",
+ "tokio",
 ]
 
 [[package]]
 name = "mail-daemon"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "mail-core",
  "mail-gmail",
@@ -1082,7 +1083,7 @@ dependencies = [
 
 [[package]]
 name = "mail-gmail"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "base64 0.22.1",
  "mail-core",
@@ -1100,7 +1101,7 @@ dependencies = [
 
 [[package]]
 name = "mail-graph"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "mail-core",
  "mail-imap",
@@ -1117,7 +1118,7 @@ dependencies = [
 
 [[package]]
 name = "mail-imap"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "async-imap",
  "base64 0.22.1",
@@ -1135,7 +1136,7 @@ dependencies = [
 
 [[package]]
 name = "mail-jmap"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "mail-core",
  "mail-imap",
@@ -1150,7 +1151,7 @@ dependencies = [
 
 [[package]]
 name = "mail-oauth"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "base64 0.22.1",
  "mail-core",
@@ -1179,7 +1180,7 @@ dependencies = [
 
 [[package]]
 name = "mail-protocol"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "mail-core",
  "serde",
@@ -1190,19 +1191,23 @@ dependencies = [
 
 [[package]]
 name = "mail-smtp"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "lettre",
  "mail-core",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "time",
  "tokio",
+ "tokio-rustls",
  "tracing",
+ "webpki-roots",
 ]
 
 [[package]]
 name = "mail-store"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "mail-core",
  "rusqlite",
@@ -1326,7 +1331,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pigeon"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "clap",
  "mail-cli",
