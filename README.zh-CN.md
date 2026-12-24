@@ -6,7 +6,7 @@
 *A lightweight, pure-Rust daemonized mail client built for both humans and AI agents.*
 
 单二进制常驻邮件引擎 + 极薄 CLI + 可选 Mihomo 式外置 WebUI（`webui/` 源码已随仓库完整提交）：
-- **实测物理内存仅 ~8.7 MB**，空闲 CPU **0.0%**，零 JS / Python / OpenSSL / `aws-lc-rs` 运行时依赖（纯 `rustls` + `ring` + 内嵌 SQLite WAL & FTS5）。
+- **Linux 发行二进制仅 ~5 MB**，实测双 Gmail `IDLE` 常驻内存 **macOS ~8.7 MB / 树莓派（`aarch64`）~16–19 MB RSS**，空闲 CPU **0.0%**，零 JS / Python / OpenSSL / `aws-lc-rs` 运行时依赖（纯 `rustls` + `ring` + 内嵌 SQLite WAL & FTS5）。
 - 全工作区强制 `#![forbid(unsafe_code)]`，编译期隔离 CLI 与 Daemon。
 - **Linux 优先、兼顾 macOS**：支持本机 Unix Socket (`0600`)、远程 HTTP JSON-RPC + SSE 双栈，并提供 Linux `systemd` 与 macOS `launchd` 后台服务模板。
 
@@ -23,11 +23,11 @@
 
 ### 给人类用
 - **Mihomo 式外置 WebUI**（`webui/`，Vite + React 19 + Tailwind CSS v4）：源码已随仓库提交，独立构建为静态文件 `webui/dist/` 并由 Daemon 的 `--external-ui` 托管在 `/ui/`，零前端依赖污染后端内存。
-- **统一收件箱与多账号**：默认「所有邮件」聚合视图、每账号独立色标、可折叠目录树、点击账号即编辑热加载（无需重启 Daemon）。
+- **统一收件箱与多账号**：默认「所有邮件」聚合视图、支持自定义每个邮箱显示名、8 色调色板与克制的淡色调邮件卡片、可折叠目录树，并提供独立的**邮箱配置**页面（2 步快速接入与服务商自动识别，热更新授权码 / 应用密码与服务器参数，无需重启 Daemon）。
 - **跨目录毫秒级秒开**：本地 SQLite 正文缓存支持按同账号 `message_id` 跨目录复用（如 `INBOX` ↔ `[Gmail]/All Mail`），搭配 `IDLE` 宽限窗口与免重复 `EXAMINE`，打开已缓存邮件仅需 **1–2 ms**。
-- **隐私与安全渲染**：`DOMPurify` 清洗 HTML 邮件，默认拦截远程外链图片（支持单封放行、信任发件人白名单与全局开关）。
+- **隐私与安全渲染**：`DOMPurify` 清洗 HTML 邮件，默认拦截远程外链图片（支持单封放行、可筛选的纵向信任发件人列表与全局开关）。
 - **完整草稿体验**：支持保存无收件人/无主题的半成品草稿、2.5 秒防抖自动保存、原位 `replace_uid` 替换（零重复草稿）、发送后自动清理及一键丢弃。
-- **舒适交互**：浅色 / 深色 / 跟随系统主题、键盘快捷键（`C` 写邮件、`/` 搜索、`J`/`K` 切换、`R` 回复）、响应式移动端布局，以及 `#token=...&name=...` URL Fragment 一键自动配好节点。
+- **舒适交互、断线重连与通知**：浅色 / 深色 / 跟随系统主题、4 Tab 偏好设置（`外观 / 邮箱 / 通知 / 隐私`）、自愈型 SSE 长连接（指数退避重连、唤醒补拉与前台心跳探活）、新邮件提醒（双音提示音、`(N) Pigeon` 标签页未读数、图标红点及 HTTPS/`localhost` 系统桌面通知）、键盘快捷键（`C` / `/` / `J` / `K` / `R`）、响应式移动端布局，以及 `#token=...&name=...` URL Fragment 一键自动配好节点。
 
 ---
 
@@ -93,7 +93,11 @@
 
 ## 快速开始
 
-### 1. 构建单二进制
+### 1. 下载预编译包或从源码构建
+
+[GitHub Releases](https://github.com/fingergohappy/pigeon/releases) 已提供预编译的 `linux-amd64`、`linux-arm64`（树莓派可用）、`linux-armv7` 二进制以及外置 WebUI 静态包（`pigeon-webui.tar.gz`）。
+
+也可自行从源码构建：
 
 ```bash
 cargo build --release --bin pigeon
@@ -179,6 +183,8 @@ pigeon daemon --mode both \
 ```text
 http://127.0.0.1:7878/ui/#token=<YOUR_TOKEN>&name=MyNode
 ```
+
+> **提示（远程启用系统桌面通知）：** 浏览器仅在 `https://` 或 `http://localhost` 下允许系统桌面弹窗通知。若部署在树莓派等 Tailscale 内网节点，可在服务端执行 `tailscale serve --bg 7878` 开启仅 Tailnet 内网可见的 HTTPS 反代（原 HTTP `:7878` 端口仍可同时供 CLI / Agent 使用）。
 
 直接用 `curl` 调用：
 

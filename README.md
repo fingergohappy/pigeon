@@ -5,7 +5,7 @@
 **A lightweight, pure-Rust daemonized mail client built for both humans and AI agents.**
 
 Single native binary mail engine + thin CLI + optional Mihomo-style external WebUI (`webui/` source is included in this repository):
-- **~8.7 MB physical RAM footprint** and **0.0% idle CPU** in real-world 2-account Gmail testing; zero JS / Python / OpenSSL / `aws-lc-rs` runtime dependencies (pure `rustls` + `ring` + bundled SQLite WAL & FTS5).
+- **~5 MB stripped Linux binary**, **~8.7 MB RSS on macOS / ~16–19 MB RSS on Raspberry Pi (`aarch64`)**, and **0.0% idle CPU** in real-world 2-account Gmail `IDLE` testing; zero JS / Python / OpenSSL / `aws-lc-rs` runtime dependencies (pure `rustls` + `ring` + bundled SQLite WAL & FTS5).
 - `#![forbid(unsafe_code)]` across the entire workspace, with compile-time isolation between the CLI and daemon.
 - **Linux-first, macOS-ready**: local Unix Domain Socket (`0600`), remote HTTP JSON-RPC + SSE dual-stack, and ready-to-use `systemd` & `launchd` service templates.
 
@@ -22,11 +22,11 @@ Single native binary mail engine + thin CLI + optional Mihomo-style external Web
 
 ### Built for Humans
 - **Mihomo-Style External WebUI** (`webui/`, Vite + React 19 + Tailwind CSS v4): Built separately into static files (`webui/dist/`) and served by the daemon at `/ui/` via `--external-ui`, adding zero frontend bloat to the backend process.
-- **Unified All Mail & Multi-Account**: First-class unified `All Mail` view, deterministic per-account color identity, collapsible folder trees, and click-to-edit hot account reloading without restarting the daemon.
+- **Unified All Mail & Multi-Account**: First-class unified `All Mail` view, custom per-account display names, an 8-color palette with subtle account-tinted email cards, collapsible folder trees, and a dedicated **Mailbox Config** modal (2-field quick setup with provider auto-detection and hot-updating auth codes / app passwords without restarting the daemon).
 - **Instant Cross-Folder Reads**: SQLite body cache reuses message bodies across folders by `(account_id, message_id)` (e.g. `INBOX` ↔ `[Gmail]/All Mail`). Combined with an `IDLE` grace window and redundant `EXAMINE` elimination, cached opens take **1–2 ms**.
-- **Safe & Private Rendering**: HTML emails are sanitized with `DOMPurify`, blocking remote tracking images by default (with one-click reveal, trusted-sender allowlist, and global toggle).
+- **Safe & Private Rendering**: HTML emails are sanitized with `DOMPurify`, blocking remote tracking images by default (with one-click reveal, vertical searchable trusted-sender allowlist, and global toggle).
 - **Complete Drafts Workflow**: Save incomplete drafts without recipients or subject, 2.5s debounced auto-save, in-place `replace_uid` updates (no duplicate drafts), auto-cleanup on send, and one-click discard.
-- **Ergonomic UI**: Light / Dark / System themes, keyboard shortcuts (`C` compose, `/` search, `J`/`K` navigate, `R` reply), responsive mobile layout, and `#token=...&name=...` URL fragment auto-configuration.
+- **Ergonomic UI, Auto-Reconnect & Notifications**: Light / Dark / System themes, 4-tab Settings (`Appearance / Accounts / Notifications / Privacy`), self-healing SSE (exponential backoff reconnect, wake-up catch-up sync, and liveness watchdog), new-mail alerts (Web Audio chime, `(N) Pigeon` tab unread count, favicon badge dot, and OS desktop notifications on HTTPS/`localhost`), keyboard shortcuts (`C`, `/`, `J`/`K`, `R`), responsive mobile layout, and `#token=...&name=...` URL fragment auto-configuration.
 
 ---
 
@@ -92,7 +92,11 @@ Single native binary mail engine + thin CLI + optional Mihomo-style external Web
 
 ## Quickstart
 
-### 1. Build the Single Binary
+### 1. Install or Build the Single Binary
+
+Prebuilt stripped binaries (`linux-amd64`, `linux-arm64` for Raspberry Pi, `linux-armv7`) and the static WebUI bundle (`pigeon-webui.tar.gz`) are published on [GitHub Releases](https://github.com/fingergohappy/pigeon/releases).
+
+Or build from source:
 
 ```bash
 cargo build --release --bin pigeon
@@ -178,6 +182,8 @@ Open `http://127.0.0.1:7878/ui/`, or use a one-click auto-config URL fragment (i
 ```text
 http://127.0.0.1:7878/ui/#token=<YOUR_TOKEN>&name=MyNode
 ```
+
+> **Tip (Desktop Notifications over Remote HTTPS):** Browsers only allow native OS `Notification` popups on `https://` or `http://localhost`. When running on a private Tailscale host (e.g. Raspberry Pi), expose HTTPS inside your tailnet with `tailscale serve --bg 7878` (keeping plain HTTP `:7878` intact for CLI/agents).
 
 Call directly with `curl`:
 
