@@ -1,7 +1,6 @@
 //! Unix Domain Socket IPC 服务端与生命周期管理。
 
 use std::collections::HashMap;
-#[cfg(unix)]
 use std::fs;
 #[cfg(unix)]
 use std::io;
@@ -37,7 +36,9 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
-use tracing::{debug, info, warn};
+#[cfg(unix)]
+use tracing::debug;
+use tracing::{info, warn};
 
 use crate::accounts_config::{
     AccountConfig, ImapAccountConfig, JmapAccountConfig, SecretSourceConfig, ServerTransportMode,

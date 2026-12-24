@@ -7,6 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use mail_core::{MailError, SecretValue};
+#[cfg(unix)]
 use mail_protocol::default_socket_path;
 use serde::{Deserialize, Serialize};
 
