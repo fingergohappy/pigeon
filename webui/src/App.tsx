@@ -2004,6 +2004,9 @@ export default function App() {
                           : '';
 
                     const accTone = getAccountTone(m.accountId, prefs.accountColors);
+                    const accInfo = accountMap.get(m.accountId);
+                    const accLabel = getAccountLabel(accInfo, prefs.accountLabels, m.accountId);
+                    const accEmail = accInfo?.email.address ?? '';
                     const cardStyle: CSSProperties = prefs.tintCardsByAccount
                       ? active
                         ? ({
@@ -2070,7 +2073,7 @@ export default function App() {
                                 )
                               )}
                               <span
-                                className={`truncate text-[13px] ${
+                                className={`min-w-0 truncate text-[13px] ${
                                   seen && view !== 'drafts'
                                     ? 'font-normal text-[var(--text-secondary)]'
                                     : 'font-semibold text-[var(--text-primary)]'
@@ -2078,6 +2081,24 @@ export default function App() {
                               >
                                 {senderName}
                               </span>
+                              {isUnified && (
+                                <span
+                                  title={`收件邮箱：${accLabel}${accEmail ? ` <${accEmail}>` : ''}`}
+                                  style={{
+                                    backgroundColor: accTone.bg,
+                                    color: accTone.fg,
+                                    borderColor: accTone.border,
+                                  }}
+                                  className="inline-flex shrink-0 items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium leading-none"
+                                >
+                                  <span
+                                    className="h-1.5 w-1.5 shrink-0 rounded-full"
+                                    style={{ backgroundColor: accTone.dot }}
+                                    aria-hidden="true"
+                                  />
+                                  <span className="max-w-[104px] truncate">{accLabel}</span>
+                                </span>
+                              )}
                               {flagged && (
                                 <Star
                                   aria-label="已加星标"
@@ -2102,35 +2123,17 @@ export default function App() {
                             {m.subject || '（无主题）'}
                           </div>
 
-                          {(subLine || m.has_attachments || isUnified) && (
+                          {(subLine || m.has_attachments) && (
                             <div className="flex items-center justify-between gap-2 pt-0.5">
                               <span className="truncate text-[11.5px] text-[var(--text-muted)]">
                                 {subLine}
                               </span>
-                              <span className="flex shrink-0 items-center gap-2">
-                                {m.has_attachments && (
-                                  <Paperclip
-                                    aria-label="含附件"
-                                    className="h-3 w-3 shrink-0 text-[var(--text-muted)]"
-                                  />
-                                )}
-                                {isUnified && (
-                                  <span className="inline-flex min-w-0 shrink-0 items-center gap-1 text-[11px] text-[var(--text-muted)]">
-                                    <span
-                                      className="h-1.5 w-1.5 shrink-0 rounded-full"
-                                      style={{ backgroundColor: accTone.dot }}
-                                      aria-hidden="true"
-                                    />
-                                    <span className="max-w-[110px] truncate">
-                                      {getAccountLabel(
-                                        accountMap.get(m.accountId),
-                                        prefs.accountLabels,
-                                        m.accountId,
-                                      )}
-                                    </span>
-                                  </span>
-                                )}
-                              </span>
+                              {m.has_attachments && (
+                                <Paperclip
+                                  aria-label="含附件"
+                                  className="h-3 w-3 shrink-0 text-[var(--text-muted)]"
+                                />
+                              )}
                             </div>
                           )}
                         </div>
