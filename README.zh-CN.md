@@ -277,6 +277,12 @@ cd webui && npx tsc --noEmit && npm run build
 
 ---
 
+## 社区
+
+感谢 [LINUX DO](https://linux.do/) 社区提供的开源分享与技术交流平台。
+
+---
+
 ## 开源协议
 
-本项目基于 [MIT OR Apache-2.0](Cargo.toml) 双协议开源。
+本项目基于 [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE) 双协议开源。

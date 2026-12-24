@@ -274,6 +274,12 @@ cd webui && npx tsc --noEmit && npm run build
 
 ---
 
+## Community
+
+Thanks to [LINUX DO](https://linux.do/) for the open-source sharing spirit and community discussion.
+
+---
+
 ## License
 
-Dual-licensed under [MIT OR Apache-2.0](Cargo.toml).
+Dual-licensed under [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE).
