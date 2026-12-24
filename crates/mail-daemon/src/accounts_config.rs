@@ -116,7 +116,7 @@ pub struct AccountConfig {
 }
 
 /// TOML 中的 JMAP 服务参数。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JmapAccountConfig {
     /// JMAP 服务根 URL（如 `https://api.fastmail.com`）。
     pub server_url: String,
@@ -178,7 +178,7 @@ impl AccountConfig {
 }
 
 /// TOML 中的 SMTP 发信参数。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmtpAccountConfig {
     /// SMTP 服务器主机名。
     pub host: String,
@@ -199,7 +199,7 @@ pub struct SmtpAccountConfig {
 }
 
 /// TOML 中的 IMAP 连接参数。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImapAccountConfig {
     /// IMAP 服务器主机名。
     pub host: String,

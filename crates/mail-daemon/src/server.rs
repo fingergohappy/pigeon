@@ -178,36 +178,44 @@ pub async fn start(config: DaemonConfig) -> Result<DaemonHandle, MailError> {
     let shutdown = CancellationToken::new();
     let tracker = TaskTracker::new();
 
-    // 根据 TOML 配置构建跨平台 SecretStore 并拉起对应账号 Actor 与 SMTP Sender。
+    // 根据 TOML 配置构建跨平台 SecretStore 并拉起对应账号 Actor 与 SMTP Sender（每账号独立子令牌便于热重载取消）。
     let secret_store = MultiBackendSecretStore::from_accounts(&config.accounts);
-    let mut handles = HashMap::new();
+    let actors = ActorRegistry::default();
     let mut sender_entries = HashMap::new();
-    let mut offline_errors = Vec::new();
 
     for acc in &config.accounts {
         store.upsert_account(acc.to_summary()).await?;
+        let mut temp_handles = HashMap::new();
+        let child_cancel = shutdown.child_token();
         let outcome = start_account_backend(
             acc,
             &secret_store,
             &store,
             &event_bus,
-            &shutdown,
+            &child_cancel,
             &tracker,
-            &mut handles,
+            &mut temp_handles,
             &mut sender_entries,
         )
         .await;
-        if let Err(err) = outcome {
-            warn!(account = %acc.id, error = %err, "account stays offline");
-            offline_errors.push(AccountRuntimeStatus {
-                account: acc.id.clone(),
-                state: AccountConnectionState::Error,
-                last_error: Some(err.to_string()),
-            });
+        match outcome {
+            Ok(()) => {
+                if let Some((_k, handle)) = temp_handles.into_iter().next() {
+                    actors.upsert(&acc.id, handle, child_cancel);
+                }
+            }
+            Err(err) => {
+                child_cancel.cancel();
+                warn!(account = %acc.id, error = %err, "account stays offline");
+                actors.set_offline_error(AccountRuntimeStatus {
+                    account: acc.id.clone(),
+                    state: AccountConnectionState::Error,
+                    last_error: Some(err.to_string()),
+                });
+            }
         }
     }
 
-    let actors = ActorRegistry::new(handles, offline_errors);
     let senders = SenderRegistry::new(sender_entries);
     start_inner(config, store, event_bus, shutdown, tracker, actors, senders).await
 }
@@ -1399,6 +1407,10 @@ async fn handle_upsert_account(req: Request, state: &ServerState) -> Result<Resp
         .ok()
         .and_then(|g| g.get(&id).cloned());
 
+    let secret_updated = secret
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
     let secret_source =
         match secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw_secret) => {
@@ -1494,8 +1506,28 @@ async fn handle_upsert_account(req: Request, state: &ServerState) -> Result<Resp
         secret: secret_source,
     };
 
-    // 校验协议必填参数后再落盘，防止写入半残配置。
     let summary = acc.to_summary();
+
+    // 若仅修改显示名称等非连接参数（且凭证未变更、Actor 在线），直接更新元数据避免触发重连与全量同步。
+    let connection_unchanged = !secret_updated
+        && state.actors.get(&id).is_some()
+        && existing.as_ref().is_some_and(|old| {
+            old.email == acc.email
+                && old.protocol == acc.protocol
+                && old.imap == acc.imap
+                && old.smtp == acc.smtp
+                && old.jmap == acc.jmap
+        });
+    if connection_unchanged {
+        state.store.upsert_account(summary.clone()).await?;
+        if let Ok(mut g) = state.account_configs.write() {
+            g.insert(id, acc);
+        }
+        persist_accounts_to_config(state)?;
+        return Ok(Response::AccountSaved(summary));
+    }
+
+    // 校验协议必填参数后再落盘，防止写入半残配置。
     let secret_store = MultiBackendSecretStore::from_accounts(std::slice::from_ref(&acc));
     let mut temp_handles = HashMap::new();
     let mut temp_senders = HashMap::new();

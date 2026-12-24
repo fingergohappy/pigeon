@@ -1583,6 +1583,7 @@ var = "PW"
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn hot_upsert_and_delete_account_persists_config_and_0600_secret() {
         let pid = std::process::id();
         let cfg_dir = PathBuf::from(format!("/tmp/pigeon-hotacc-t-{pid}"));
@@ -1642,9 +1643,48 @@ var = "PW"
         assert!(cfg_text.contains("[client]"));
         assert!(cfg_text.contains("qq.secret"));
 
-        let del = send_request(
+        // 仅修改显示名称（未改连接参数与密码）：应原地更新 SQLite 与 config.toml，不重建/重启 Actor。
+        let renamed = send_request(
             &sock,
             2,
+            Request::UpsertAccount {
+                id: AccountId::new("qq").unwrap(),
+                display_name: "QQ 工作".to_owned(),
+                email: EmailAddress::address_only("alice@qq.com").unwrap(),
+                protocol: ProtocolKind::ImapSmtp,
+                imap_host: Some("imap.qq.com".to_owned()),
+                imap_port: Some(993),
+                imap_tls: Some(true),
+                imap_username: None,
+                smtp_host: Some("smtp.qq.com".to_owned()),
+                smtp_port: Some(465),
+                smtp_security: Some("implicit_tls".to_owned()),
+                smtp_username: None,
+                jmap_server_url: None,
+                secret: None,
+                sync_on_start: Some(false),
+            },
+        )
+        .await;
+        assert!(matches!(
+            renamed.result,
+            ResponseResult::Ok {
+                data: Response::AccountSaved(ref s)
+            } if s.display_name == "QQ 工作"
+        ));
+        let cfg_after_rename = fs::read_to_string(&cfg_path).unwrap();
+        assert!(cfg_after_rename.contains("display_name = \"QQ 工作\""));
+        let list_after_rename = send_request(&sock, 3, Request::ListAccounts).await;
+        assert!(matches!(
+            list_after_rename.result,
+            ResponseResult::Ok {
+                data: Response::Accounts(ref v)
+            } if v.len() == 1 && v[0].display_name == "QQ 工作"
+        ));
+
+        let del = send_request(
+            &sock,
+            4,
             Request::DeleteAccount {
                 account: AccountId::new("qq").unwrap(),
             },
@@ -1658,7 +1698,7 @@ var = "PW"
         ));
         assert!(!secret_file.exists());
 
-        let list = send_request(&sock, 3, Request::ListAccounts).await;
+        let list = send_request(&sock, 5, Request::ListAccounts).await;
         assert!(matches!(
             list.result,
             ResponseResult::Ok {
