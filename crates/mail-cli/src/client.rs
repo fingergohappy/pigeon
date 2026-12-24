@@ -4,10 +4,14 @@ use std::path::PathBuf;
 
 use mail_core::{AccountId, MailError, SecretValue};
 use mail_protocol::{
-    Event, EventEnvelope, MAX_FRAME_BYTES, Request, RequestEnvelope, Response, ResponseEnvelope,
-    ResponseResult, decode_line, encode_line,
+    Event, EventEnvelope, Request, RequestEnvelope, Response, ResponseEnvelope, ResponseResult,
+    decode_line,
 };
+#[cfg(unix)]
+use mail_protocol::{MAX_FRAME_BYTES, encode_line};
+#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 
 use crate::config::ClientTarget;
@@ -95,6 +99,7 @@ impl DaemonClient {
     }
 }
 
+#[cfg(unix)]
 async fn unix_request(socket_path: &PathBuf, req: Request) -> Result<Response, CliError> {
     let mut stream = unix_connect(socket_path).await?;
     let payload = encode_line(&RequestEnvelope::new(1, req))?;
@@ -114,6 +119,15 @@ async fn unix_request(socket_path: &PathBuf, req: Request) -> Result<Response, C
         ResponseResult::Ok { data } => Ok(data),
         ResponseResult::Err { error } => Err(CliError::Rpc(error)),
     }
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unused_async)]
+async fn unix_request(_socket_path: &PathBuf, _req: Request) -> Result<Response, CliError> {
+    Err(CliError::Local(MailError::InvalidInput {
+        field: "socket",
+        reason: "Unix Domain Socket is not supported on this platform; use HTTP mode (default http://127.0.0.1:7878 or --url)".to_owned(),
+    }))
 }
 
 async fn http_request(
@@ -151,6 +165,7 @@ async fn http_request(
     }
 }
 
+#[cfg(unix)]
 async fn unix_watch<F>(
     socket_path: &PathBuf,
     account: Option<AccountId>,
@@ -204,6 +219,22 @@ where
     }
 
     Ok(())
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unused_async)]
+async fn unix_watch<F>(
+    _socket_path: &PathBuf,
+    _account: Option<AccountId>,
+    _on_event: F,
+) -> Result<(), CliError>
+where
+    F: FnMut(&EventEnvelope) -> Result<(), CliError>,
+{
+    Err(CliError::Local(MailError::InvalidInput {
+        field: "socket",
+        reason: "Unix Domain Socket is not supported on this platform; use HTTP mode (default http://127.0.0.1:7878 or --url)".to_owned(),
+    }))
 }
 
 async fn http_watch<F>(
@@ -278,6 +309,7 @@ where
     Ok(())
 }
 
+#[cfg(unix)]
 async fn unix_connect(socket_path: &PathBuf) -> Result<UnixStream, CliError> {
     UnixStream::connect(socket_path).await.map_err(|err| {
         CliError::Local(MailError::DaemonUnavailable {
@@ -288,6 +320,7 @@ async fn unix_connect(socket_path: &PathBuf) -> Result<UnixStream, CliError> {
 }
 
 /// 带字节上限地读取一行服务端响应/事件；返回 `Ok(None)` 表示服务端正常断开（EOF）。
+#[cfg(unix)]
 async fn read_bounded_line(
     reader: &mut BufReader<UnixStream>,
 ) -> Result<Option<Vec<u8>>, CliError> {

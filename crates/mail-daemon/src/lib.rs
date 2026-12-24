@@ -27,7 +27,7 @@ pub use outbox_worker::{AccountSenderEntry, DynSender, SenderRegistry, spawn_out
 pub use secret_store::MultiBackendSecretStore;
 pub use server::{DaemonHandle, run, start, start_with_actors_and_senders, start_with_registry};
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;

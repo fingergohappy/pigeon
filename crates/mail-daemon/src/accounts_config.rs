@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 
 /// 解析默认的 TOML 配置文件路径。
 ///
-/// 优先级：`PIGEON_CONFIG` → `$XDG_CONFIG_HOME/pigeon/config.toml` → `$HOME/.pigeon/config.toml`。
+/// 优先级：`PIGEON_CONFIG` → `$XDG_CONFIG_HOME/pigeon/config.toml` → `$HOME/.pigeon/config.toml`
+/// → `%USERPROFILE%\.pigeon\config.toml`。
 #[must_use]
 pub fn default_config_path() -> PathBuf {
     if let Some(explicit) = env::var_os("PIGEON_CONFIG").filter(|v| !v.is_empty()) {
@@ -24,10 +25,20 @@ pub fn default_config_path() -> PathBuf {
     if let Some(cfg_home) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         return PathBuf::from(cfg_home).join("pigeon").join("config.toml");
     }
-    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+    if let Some(home) = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+    {
         return PathBuf::from(home).join(".pigeon").join("config.toml");
     }
-    PathBuf::from("/etc/pigeon/config.toml")
+    #[cfg(unix)]
+    {
+        PathBuf::from("/etc/pigeon/config.toml")
+    }
+    #[cfg(not(unix))]
+    {
+        env::temp_dir().join("pigeon").join("config.toml")
+    }
 }
 
 /// Daemon 监听传输模式（本机 Unix Socket、远程 `HTTP` 或两者同时开启）。

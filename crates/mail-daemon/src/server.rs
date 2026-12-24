@@ -1,7 +1,9 @@
 //! Unix Domain Socket IPC 服务端与生命周期管理。
 
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -15,16 +17,22 @@ use mail_graph::{GraphBackend, GraphConfig};
 use mail_imap::ImapBackend;
 use mail_jmap::{JmapBackend, JmapConfig};
 use mail_oauth::{FileOAuthTokenProvider, OAuthClient, OAuthClientConfig};
+#[cfg(unix)]
+use mail_protocol::EventEnvelope;
 use mail_protocol::{
-    AccountConnectionState, AccountRuntimeStatus, CodecError, DaemonStatus, Event, EventEnvelope,
-    OutboxItem, PROTOCOL_VERSION, Request, RequestEnvelope, Response, ResponseEnvelope, RpcError,
-    decode_line, encode_line,
+    AccountConnectionState, AccountRuntimeStatus, CodecError, DaemonStatus, Event, OutboxItem,
+    PROTOCOL_VERSION, Request, Response, ResponseEnvelope, RpcError,
 };
+#[cfg(unix)]
+use mail_protocol::{RequestEnvelope, decode_line, encode_line};
 use mail_smtp::{SmtpAuthMethod, SmtpSecurity, SmtpSender};
 use mail_store::AsyncMailStore;
+#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
+#[cfg(unix)]
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -45,15 +53,19 @@ use crate::secret_store::MultiBackendSecretStore;
 /// 优雅退出时等待在途连接排空的超时时间。
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// 单条 Unix Socket 请求行读取超时。
+#[cfg(unix)]
 const UNIX_READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// `accept()` 失败时的退避时间（防止 `EMFILE` 等错误触发零延迟空转打满 CPU）。
+#[cfg(unix)]
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
 /// RAII 守卫：在 Daemon 退出或任务被 Drop 时自动清理 Socket 文件。
+#[cfg(unix)]
 struct SocketGuard {
     path: PathBuf,
 }
 
+#[cfg(unix)]
 impl SocketGuard {
     /// 记录需要由本守卫负责清理的 Socket 文件路径。
     fn new(path: PathBuf) -> Self {
@@ -61,6 +73,7 @@ impl SocketGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for SocketGuard {
     /// Rust 的 RAII 机制：守卫变量离开作用域（无论是正常退出还是出错/panic 展开）时，
     /// 编译器会自动调用 `drop`，把遗留的 `.sock` 文件删掉。
@@ -503,14 +516,29 @@ async fn start_inner(
     actors: ActorRegistry,
     senders: SenderRegistry,
 ) -> Result<DaemonHandle, MailError> {
-    let enable_unix = matches!(
-        config.transport_mode,
-        ServerTransportMode::Local | ServerTransportMode::Both
+    #[cfg(unix)]
+    let (enable_unix, enable_http) = (
+        matches!(
+            config.transport_mode,
+            ServerTransportMode::Local | ServerTransportMode::Both
+        ),
+        matches!(
+            config.transport_mode,
+            ServerTransportMode::Http | ServerTransportMode::Both
+        ),
     );
-    let enable_http = matches!(
-        config.transport_mode,
-        ServerTransportMode::Http | ServerTransportMode::Both
-    );
+    #[cfg(not(unix))]
+    let (enable_unix, enable_http) = {
+        if matches!(
+            config.transport_mode,
+            ServerTransportMode::Local | ServerTransportMode::Both
+        ) {
+            info!(
+                "Unix Domain Socket is unavailable on this platform; enabling loopback HTTP listener instead"
+            );
+        }
+        (false, true)
+    };
 
     let http_listener = if enable_http {
         let listen_str = config.http_listen.as_deref().unwrap_or(DEFAULT_HTTP_LISTEN);
@@ -528,6 +556,7 @@ async fn start_inner(
         None
     };
 
+    #[cfg(unix)]
     let unix_listener = if enable_unix {
         prepare_socket_path(&config.socket_path).await?;
         let listener = UnixListener::bind(&config.socket_path).map_err(|err| {
@@ -593,6 +622,7 @@ async fn start_inner(
         "pigeon daemon listening"
     );
 
+    #[cfg(unix)]
     let unix_task = unix_listener.map(|(listener, guard)| {
         let s = Arc::clone(&state);
         let t = tracker.clone();
@@ -610,6 +640,7 @@ async fn start_inner(
     });
 
     let accept_task = tokio::spawn(async move {
+        #[cfg(unix)]
         if let Some(task) = unix_task {
             let _ = task.await;
         }
@@ -662,6 +693,7 @@ pub async fn run(config: DaemonConfig) -> Result<(), MailError> {
 }
 
 /// 准备 Socket 路径：自动创建父目录、防重复启动、清理异常退出残留的死 Socket 文件。
+#[cfg(unix)]
 async fn prepare_socket_path(socket_path: &Path) -> Result<(), MailError> {
     if let Some(parent) = socket_path.parent()
         && !parent.as_os_str().is_empty()
@@ -742,6 +774,7 @@ async fn wait_for_termination_signal() {
 ///
 /// 参数 `_guard` 的所有权被移动到这里，循环退出时自动 Drop 删除 `.sock` 文件；
 /// `tracker` 同时跟踪所有客户端连接与 `AccountActor` 任务，确保统一优雅排空。
+#[cfg(unix)]
 async fn accept_loop(
     listener: UnixListener,
     state: Arc<ServerState>,
@@ -776,6 +809,7 @@ async fn accept_loop(
 }
 
 /// 处理单个客户端连接：有界读取一帧请求 → 解码与版本检查 → 分发到对应分支。
+#[cfg(unix)]
 async fn handle_connection(stream: UnixStream, state: Arc<ServerState>) -> io::Result<()> {
     // 把双向 Socket 拆成独立的“读半部”和“写半部”，方便 `watch` 模式下同时收/发而不冲突。
     let (read_half, mut write_half) = stream.into_split();
@@ -1071,6 +1105,7 @@ pub(crate) async fn dispatch_request(
 }
 
 /// 处理 `watch` 长连接：持续把匹配账号过滤条件的事件推送给客户端。
+#[cfg(unix)]
 async fn handle_watch(
     req_id: u64,
     account_filter: Option<AccountId>,
@@ -1139,6 +1174,7 @@ async fn handle_watch(
 ///
 /// 全局生命周期事件（`DaemonReady` / `DaemonShuttingDown`）始终放行，
 /// 确保按账号过滤的订阅者也能感知 Daemon 退出。
+#[cfg(unix)]
 fn matches_account_filter(event_env: &EventEnvelope, filter: Option<&AccountId>) -> bool {
     let Some(expected) = filter else {
         return true;
@@ -1153,6 +1189,7 @@ fn matches_account_filter(event_env: &EventEnvelope, filter: Option<&AccountId>)
 }
 
 /// 有界单行读取结果。
+#[cfg(unix)]
 enum ReadLine {
     /// 对端正常关闭连接（未读到任何字节）。
     Eof,
@@ -1166,6 +1203,7 @@ enum ReadLine {
 ///
 /// 技巧：用 `.take(MAX_FRAME_BYTES + 1)` 把读取上限多放 1 字节；
 /// 只要实际读到超过 `MAX_FRAME_BYTES`，就能立刻判定超长，而不必等对端发完 `\n`。
+#[cfg(unix)]
 async fn read_bounded_line<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
 ) -> io::Result<ReadLine> {
@@ -1185,6 +1223,7 @@ async fn read_bounded_line<R: tokio::io::AsyncRead + Unpin>(
 }
 
 /// 将任意可序列化响应或事件编码为单行 NDJSON 写入 Socket 并立即 `flush`。
+#[cfg(unix)]
 async fn write_frame<T: serde::Serialize>(
     writer: &mut tokio::net::unix::OwnedWriteHalf,
     value: &T,

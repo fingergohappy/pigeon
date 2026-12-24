@@ -95,7 +95,7 @@
 
 ### 1. 下载预编译包或从源码构建
 
-[GitHub Releases](https://github.com/fingergohappy/pigeon/releases) 已提供预编译的 `linux-amd64`、`linux-arm64`（树莓派可用）、`linux-armv7` 二进制以及外置 WebUI 静态包（`pigeon-webui.tar.gz`）。
+[GitHub Releases](https://github.com/fingergohappy/pigeon/releases) 已提供预编译的 `linux-amd64`、`linux-arm64`（树莓派可用）、`linux-armv7`、`windows-amd64` 二进制以及外置 WebUI 静态包（`pigeon-webui.tar.gz`）。
 
 也可自行从源码构建：
 

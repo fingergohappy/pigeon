@@ -16,7 +16,7 @@ pub use store::MailStore;
 /// 解析默认的本地 SQLite 数据库路径。
 ///
 /// 优先级：`PIGEON_DB` → `$XDG_DATA_HOME/pigeon/pigeon.db`
-/// → `$HOME/.pigeon/pigeon.db` → `/tmp/pigeon.db`。
+/// → `$HOME/.pigeon/pigeon.db` → `%USERPROFILE%\.pigeon\pigeon.db` → 临时目录。
 #[must_use]
 pub fn default_db_path() -> PathBuf {
     if let Some(explicit) = env::var_os("PIGEON_DB").filter(|v| !v.is_empty()) {
@@ -25,10 +25,13 @@ pub fn default_db_path() -> PathBuf {
     if let Some(data_home) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
         return PathBuf::from(data_home).join("pigeon").join("pigeon.db");
     }
-    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+    if let Some(home) = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+    {
         return PathBuf::from(home).join(".pigeon").join("pigeon.db");
     }
-    PathBuf::from("/tmp/pigeon.db")
+    env::temp_dir().join("pigeon.db")
 }
 
 #[cfg(test)]

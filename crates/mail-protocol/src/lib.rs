@@ -40,12 +40,15 @@ pub fn default_socket_path() -> PathBuf {
             .join("pigeon")
             .join("pigeon.sock");
     }
-    // 3. macOS 通常没有 XDG_RUNTIME_DIR，退回到当前用户家目录下的隐藏文件夹。
-    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+    // 3. macOS / Windows 通常没有 XDG_RUNTIME_DIR，退回到用户家目录下的隐藏文件夹。
+    if let Some(home) = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+    {
         return PathBuf::from(home).join(".pigeon").join("pigeon.sock");
     }
-    // 4. 极端情况下连 HOME 都没有时兜底使用 /tmp。
-    PathBuf::from("/tmp/pigeon.sock")
+    // 4. 极端情况下连 HOME/USERPROFILE 都没有时兜底使用系统临时目录。
+    env::temp_dir().join("pigeon.sock")
 }
 
 #[cfg(test)]

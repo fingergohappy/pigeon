@@ -94,7 +94,7 @@ Single native binary mail engine + thin CLI + optional Mihomo-style external Web
 
 ### 1. Install or Build the Single Binary
 
-Prebuilt stripped binaries (`linux-amd64`, `linux-arm64` for Raspberry Pi, `linux-armv7`) and the static WebUI bundle (`pigeon-webui.tar.gz`) are published on [GitHub Releases](https://github.com/fingergohappy/pigeon/releases).
+Prebuilt stripped binaries (`linux-amd64`, `linux-arm64` for Raspberry Pi, `linux-armv7`, `windows-amd64`) and the static WebUI bundle (`pigeon-webui.tar.gz`) are published on [GitHub Releases](https://github.com/fingergohappy/pigeon/releases).
 
 Or build from source:
 

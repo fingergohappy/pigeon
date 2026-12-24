@@ -68,10 +68,20 @@ pub fn default_client_config_path() -> PathBuf {
     if let Some(cfg_home) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         return PathBuf::from(cfg_home).join("pigeon").join("config.toml");
     }
-    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+    if let Some(home) = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+    {
         return PathBuf::from(home).join(".pigeon").join("config.toml");
     }
-    PathBuf::from("/etc/pigeon/config.toml")
+    #[cfg(unix)]
+    {
+        PathBuf::from("/etc/pigeon/config.toml")
+    }
+    #[cfg(not(unix))]
+    {
+        env::temp_dir().join("pigeon").join("config.toml")
+    }
 }
 
 /// 读取 `TOML` 配置中的 `[client]` 段；文件不存在时返回默认值。
@@ -135,9 +145,23 @@ pub fn resolve_client_target(
         .or(section.mode)
         .unwrap_or(ClientTransportMode::Local);
     match mode {
+        #[cfg(unix)]
         ClientTransportMode::Local => Ok(ClientTarget::Unix(
             section.socket.clone().unwrap_or_else(default_socket_path),
         )),
+        #[cfg(not(unix))]
+        ClientTransportMode::Local => {
+            let url = section
+                .url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .unwrap_or("http://127.0.0.1:7878");
+            Ok(ClientTarget::Http {
+                base_url: url.trim_end_matches('/').to_owned(),
+                token,
+            })
+        }
         ClientTransportMode::Http => {
             let url = section
                 .url
