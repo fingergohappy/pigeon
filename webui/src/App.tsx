@@ -40,7 +40,13 @@ import {
   saveProfiles,
   subscribeEvents,
   type SseState,
+  type SseSubscription,
 } from './api';
+import {
+  playNotificationChime,
+  setFaviconBadge,
+  showDesktopNotification,
+} from './notifications';
 import { AccountsModal } from './components/AccountsModal';
 import { ComposeModal, type DraftPayload } from './components/ComposeModal';
 import { ConnectionModal } from './components/ConnectionModal';
@@ -296,6 +302,12 @@ export default function App() {
 
   const toastTimer = useRef<number | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const sseSubRef = useRef<SseSubscription | null>(null);
+  const notifiedMailKeysRef = useRef<Set<string>>(new Set());
+  const [bgNewMailCount, setBgNewMailCount] = useState(0);
+  const [isDocHidden, setIsDocHidden] = useState(
+    () => typeof document !== 'undefined' && document.hidden,
+  );
   const foldersRef = useRef<Record<string, Folder[]>>({});
   foldersRef.current = foldersByAccount;
   const foldersInFlightRef = useRef<Map<string, Promise<Folder[]>>>(new Map());
@@ -759,51 +771,144 @@ export default function App() {
     }
   }, [view, activeAccount, activeFolder, activeQuery, searchRemote, loadList, loadOutbox]);
 
-  useEffect(() => {
-    if (!activeProfile) return;
-    const unsub = subscribeEvents(
-      activeProfile,
-      (ev: EventEnvelope) => {
-        const e = ev.event;
-        if (e.event === 'new_mail') {
-          showToast(`[${e.account}] 新邮件：${e.summary.subject}`);
-          if (
-            (isUnified || e.account === activeAccount) &&
-            !activeQuery &&
-            (view === 'inbox' || view === 'all')
-          ) {
-            void loadList({ append: false });
-          }
-        } else if (e.event === 'outbox_updated') {
-          if (view === 'outbox') void loadOutbox();
-        } else if (e.event === 'account_state_changed') {
-          setStatus((prev) => {
-            if (!prev) return prev;
-            const nextAccounts = prev.accounts.map((a) =>
-              a.account === e.account ? { ...a, state: e.state, last_error: e.detail } : a,
-            );
-            return { ...prev, accounts: nextAccounts };
+  const eventHandlerRef = useRef<(ev: EventEnvelope) => void>(() => {});
+  const reconnectHandlerRef = useRef<() => void>(() => {});
+
+  const silentRefreshAfterReconnect = useCallback(async () => {
+    try {
+      const [st, accs] = await Promise.all([
+        rpcCall<DaemonStatus>(activeProfile, 'status'),
+        rpcCall<AccountSummary[]>(activeProfile, 'list_accounts'),
+      ]);
+      setStatus(st);
+      setAccounts(accs);
+      if (view === 'outbox') {
+        void loadOutbox();
+      } else if (activeAccount && !activeQuery) {
+        void loadList({ append: false });
+      }
+    } catch {
+      // 静默补拉失败不弹出错误提示，等下次心跳或重连继续恢复。
+    }
+  }, [activeProfile, view, activeAccount, activeQuery, loadList, loadOutbox]);
+
+  eventHandlerRef.current = (ev: EventEnvelope) => {
+    const e = ev.event;
+    if (e.event === 'new_mail') {
+      const mailKey = `${e.account}:${e.summary.folder}:${e.summary.uid}`;
+      const seenKeys = notifiedMailKeysRef.current;
+      const isDuplicate = seenKeys.has(mailKey);
+      if (!isDuplicate) {
+        seenKeys.add(mailKey);
+        if (seenKeys.size > 500) {
+          const oldest = seenKeys.values().next().value;
+          if (oldest) seenKeys.delete(oldest);
+        }
+
+        const accLabel = getAccountLabel(
+          accountMap.get(e.account),
+          prefs.accountLabels,
+          e.account,
+        );
+        const sender = formatShortAddress(e.summary.from[0]);
+        const subject = e.summary.subject || '（无主题）';
+        showToast(`[${accLabel}] ${sender}：${subject}`);
+
+        const hidden = typeof document !== 'undefined' && document.hidden;
+        if (hidden) {
+          setBgNewMailCount((c) => c + 1);
+        }
+        const shouldAlert = !prefs.notifyOnlyWhenHidden || hidden;
+        if (shouldAlert && prefs.notificationSound) {
+          playNotificationChime();
+        }
+        if (shouldAlert && prefs.desktopNotifications) {
+          showDesktopNotification({
+            title: `${sender} · ${accLabel}`,
+            body: subject,
+            tag: mailKey,
+            onClick: () => {
+              void openMessage({ ...e.summary, accountId: e.account });
+            },
           });
         }
-      },
-      setSseState,
-    );
-    return unsub;
-  }, [
-    activeProfile,
-    activeAccount,
-    activeQuery,
-    isUnified,
-    view,
-    loadList,
-    loadOutbox,
-    showToast,
-  ]);
+      }
+
+      if (
+        (isUnified || e.account === activeAccount) &&
+        !activeQuery &&
+        (view === 'inbox' || view === 'all')
+      ) {
+        void loadList({ append: false });
+      }
+    } else if (e.event === 'outbox_updated') {
+      if (view === 'outbox') void loadOutbox();
+    } else if (e.event === 'account_state_changed') {
+      setStatus((prev) => {
+        if (!prev) return prev;
+        const nextAccounts = prev.accounts.map((a) =>
+          a.account === e.account ? { ...a, state: e.state, last_error: e.detail } : a,
+        );
+        return { ...prev, accounts: nextAccounts };
+      });
+    }
+  };
+
+  reconnectHandlerRef.current = () => {
+    void silentRefreshAfterReconnect();
+  };
+
+  // SSE 订阅仅绑定 activeProfile，切换文件夹/邮箱/视图不再反复断开重连。
+  useEffect(() => {
+    if (!activeProfile) return;
+    const sub = subscribeEvents(activeProfile, {
+      onEvent: (ev) => eventHandlerRef.current(ev),
+      onStateChange: setSseState,
+      onReconnect: () => reconnectHandlerRef.current(),
+    });
+    sseSubRef.current = sub;
+    return () => {
+      sub.close();
+      if (sseSubRef.current === sub) sseSubRef.current = null;
+    };
+  }, [activeProfile]);
 
   const unreadCount = useMemo(
     () => messages.filter((m) => !isSeen(m.flags)).length,
     [messages],
   );
+
+  // 回到前台时清零后台新邮件角标并恢复默认图标。
+  useEffect(() => {
+    const syncVisibility = () => {
+      const hidden = document.hidden;
+      setIsDocHidden(hidden);
+      if (!hidden) setBgNewMailCount(0);
+    };
+    const onFocus = () => {
+      setIsDocHidden(false);
+      setBgNewMailCount(0);
+    };
+    document.addEventListener('visibilitychange', syncVisibility);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      document.removeEventListener('visibilitychange', syncVisibility);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (isDocHidden && bgNewMailCount > 0) {
+      document.title = `(${bgNewMailCount}) 新邮件 · Pigeon`;
+      setFaviconBadge(true);
+    } else if (unreadCount > 0) {
+      document.title = `(${unreadCount}) Pigeon`;
+      setFaviconBadge(false);
+    } else {
+      document.title = 'Pigeon';
+      setFaviconBadge(false);
+    }
+  }, [isDocHidden, bgNewMailCount, unreadCount]);
 
   const visibleMessages = useMemo(() => {
     if (listFilter === 'unread') return messages.filter((m) => !isSeen(m.flags));
@@ -1479,26 +1584,40 @@ export default function App() {
 
       {/* 底部节点状态 & 设置 / 主题 */}
       <div className="flex items-center justify-between gap-1.5 border-t border-[var(--border)] px-3 py-2.5">
-        <button
-          type="button"
-          onClick={() => {
-            setShowConnModal(true);
-            setMobileMenuOpen(false);
-          }}
-          title={telemetryTooltip}
-          className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-        >
-          <span
-            className={`h-2 w-2 shrink-0 rounded-full ${
-              sseState === 'open'
-                ? 'bg-emerald-500'
-                : sseState === 'connecting'
-                  ? 'bg-amber-500 animate-pulse'
-                  : 'bg-rose-500'
-            }`}
-          />
-          <span className="truncate font-medium">{activeProfile.name}</span>
-        </button>
+        <div className="flex min-w-0 flex-1 items-center gap-1">
+          <button
+            type="button"
+            onClick={() => {
+              setShowConnModal(true);
+              setMobileMenuOpen(false);
+            }}
+            title={telemetryTooltip}
+            className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <span
+              className={`h-2 w-2 shrink-0 rounded-full ${
+                sseState === 'open'
+                  ? 'bg-emerald-500'
+                  : sseState === 'connecting'
+                    ? 'bg-amber-500 animate-pulse'
+                    : 'bg-rose-500'
+              }`}
+            />
+            <span className="truncate font-medium">{activeProfile.name}</span>
+          </button>
+          {sseState === 'connecting' && (
+            <span className="shrink-0 text-[10px] text-[var(--text-muted)]">重连中</span>
+          )}
+          {sseState === 'closed' && (
+            <button
+              type="button"
+              onClick={() => sseSubRef.current?.reconnectNow()}
+              className="shrink-0 cursor-pointer rounded-md bg-[var(--danger-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--danger)] transition hover:brightness-95"
+            >
+              重连
+            </button>
+          )}
+        </div>
         <div className="flex shrink-0 items-center gap-0.5">
           <button
             type="button"

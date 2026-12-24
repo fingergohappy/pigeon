@@ -142,30 +142,215 @@ export async function rpcCall<T>(
 
 export type SseState = 'connecting' | 'open' | 'closed';
 
+export interface SseOptions {
+  onEvent: (ev: EventEnvelope) => void;
+  onStateChange: (state: SseState) => void;
+  onReconnect?: () => void;
+}
+
+export interface SseSubscription {
+  close: () => void;
+  reconnectNow: () => void;
+}
+
+async function probeHealthWithTimeout(url: string, timeoutMs = 5000): Promise<boolean> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(`${url}/healthz`, {
+      signal: controller.signal,
+      cache: 'no-store',
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+/**
+ * 具备断线指数退避重连、息屏/切回标签页唤醒重建、以及假死连接心跳探测的 SSE 订阅。
+ */
 export function subscribeEvents(
   profile: ServerProfile,
-  onEvent: (ev: EventEnvelope) => void,
-  onStateChange: (state: SseState) => void,
-): () => void {
+  opts: SseOptions,
+): SseSubscription {
   const baseUrl = profile.url.trim().replace(/\/+$/, '');
   const token = profile.token.trim();
   const qs = token ? `?token=${encodeURIComponent(token)}` : '';
-  const es = new EventSource(`${baseUrl}/events${qs}`);
-  onStateChange('connecting');
+  const streamUrl = `${baseUrl}/events${qs}`;
 
-  es.onopen = () => onStateChange('open');
-  es.onmessage = (msg) => {
-    try {
-      const parsed = JSON.parse(msg.data) as EventEnvelope;
-      onEvent(parsed);
-    } catch {
-      // 忽略异常帧
+  let disposed = false;
+  let es: EventSource | null = null;
+  let retryTimer: number | null = null;
+  let attempt = 0;
+  let hasOpenedOnce = false;
+  let hiddenAt: number | null = null;
+  let currentState: SseState = 'closed';
+  let probing = false;
+
+  const setState = (next: SseState) => {
+    if (currentState === next) return;
+    currentState = next;
+    opts.onStateChange(next);
+  };
+
+  const clearRetry = () => {
+    if (retryTimer !== null) {
+      window.clearTimeout(retryTimer);
+      retryTimer = null;
     }
   };
-  es.onerror = () => onStateChange('closed');
 
-  return () => {
-    es.close();
-    onStateChange('closed');
+  const closeSocket = () => {
+    if (es) {
+      es.onopen = null;
+      es.onmessage = null;
+      es.onerror = null;
+      es.close();
+      es = null;
+    }
+  };
+
+  const scheduleRetry = () => {
+    if (disposed || retryTimer !== null) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setState('closed');
+      return;
+    }
+    attempt += 1;
+    // 前 2 次短暂抖动显示 connecting，连续失败才转 closed 提示用户。
+    setState(attempt <= 2 ? 'connecting' : 'closed');
+    const baseDelay = Math.min(30_000, 1000 * 2 ** (attempt - 1));
+    const jitter = Math.floor(Math.random() * 400);
+    retryTimer = window.setTimeout(() => {
+      retryTimer = null;
+      openSocket();
+    }, baseDelay + jitter);
+  };
+
+  const openSocket = () => {
+    if (disposed) return;
+    clearRetry();
+    closeSocket();
+    setState('connecting');
+
+    const socket = new EventSource(streamUrl);
+    es = socket;
+
+    socket.onopen = () => {
+      if (disposed || es !== socket) return;
+      const wasReconnect = hasOpenedOnce;
+      hasOpenedOnce = true;
+      attempt = 0;
+      setState('open');
+      if (wasReconnect) {
+        opts.onReconnect?.();
+      }
+    };
+
+    socket.onmessage = (msg) => {
+      if (disposed || es !== socket) return;
+      try {
+        const parsed = JSON.parse(msg.data) as EventEnvelope;
+        opts.onEvent(parsed);
+      } catch {
+        // 忽略异常帧
+      }
+    };
+
+    socket.onerror = () => {
+      if (disposed || es !== socket) return;
+      // 显式关闭，统一由本模块控制退避与唤醒重连（避免不同浏览器行为不一致）。
+      closeSocket();
+      scheduleRetry();
+    };
+  };
+
+  const reconnectNow = () => {
+    if (disposed) return;
+    attempt = 0;
+    clearRetry();
+    openSocket();
+  };
+
+  const onOnline = () => {
+    if (disposed) return;
+    reconnectNow();
+  };
+
+  const onOffline = () => {
+    if (disposed) return;
+    clearRetry();
+    closeSocket();
+    setState('closed');
+  };
+
+  const onPageShow = (ev: PageTransitionEvent) => {
+    if (disposed) return;
+    if (ev.persisted || currentState !== 'open') {
+      reconnectNow();
+    }
+  };
+
+  const onVisibilityChange = () => {
+    if (disposed) return;
+    if (document.visibilityState === 'hidden') {
+      hiddenAt = Date.now();
+      return;
+    }
+    const awayMs = hiddenAt !== null ? Date.now() - hiddenAt : 0;
+    hiddenAt = null;
+    if (currentState !== 'open') {
+      reconnectNow();
+    } else if (awayMs >= 45_000) {
+      // 长时间后台/息屏后 TCP 可能被 NAT/Tailscale 半关闭，主动重建连接更稳。
+      reconnectNow();
+    } else if (awayMs >= 15_000) {
+      opts.onReconnect?.();
+    }
+  };
+
+  // 定期探活，防止半关闭的「假连接」一直显示绿点却收不到事件。
+  const watchdogTimer = window.setInterval(() => {
+    if (disposed || probing) return;
+    if (document.visibilityState !== 'visible') return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    if (currentState !== 'open') {
+      if (retryTimer === null) openSocket();
+      return;
+    }
+    probing = true;
+    void probeHealthWithTimeout(baseUrl, 5000).then((ok) => {
+      probing = false;
+      if (!ok && !disposed && currentState === 'open') {
+        closeSocket();
+        scheduleRetry();
+      }
+    });
+  }, 45_000);
+
+  window.addEventListener('online', onOnline);
+  window.addEventListener('offline', onOffline);
+  window.addEventListener('pageshow', onPageShow);
+  document.addEventListener('visibilitychange', onVisibilityChange);
+
+  openSocket();
+
+  return {
+    close: () => {
+      if (disposed) return;
+      disposed = true;
+      clearRetry();
+      window.clearInterval(watchdogTimer);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('pageshow', onPageShow);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      closeSocket();
+      setState('closed');
+    },
+    reconnectNow,
   };
 }

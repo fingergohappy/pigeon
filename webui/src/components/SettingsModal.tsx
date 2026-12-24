@@ -2,6 +2,13 @@ import { useId, useMemo, useState } from 'react';
 import { Check, ChevronDown, Monitor, Moon, Pencil, Search, Sun, X } from 'lucide-react';
 import type { AccountSummary } from '../types';
 import {
+  getNotificationPermission,
+  getNotificationSupport,
+  playNotificationChime,
+  requestNotificationPermission,
+  showDesktopNotification,
+} from '../notifications';
+import {
   ACCOUNT_COLOR_OPTIONS,
   getAccountLabel,
   getAccountTone,
@@ -22,11 +29,12 @@ interface Props {
   onClose: () => void;
 }
 
-type SettingsTab = 'appearance' | 'accounts' | 'privacy';
+type SettingsTab = 'appearance' | 'accounts' | 'notifications' | 'privacy';
 
 const TABS: Array<{ id: SettingsTab; label: string }> = [
   { id: 'appearance', label: '外观' },
   { id: 'accounts', label: '邮箱' },
+  { id: 'notifications', label: '通知' },
   { id: 'privacy', label: '隐私' },
 ];
 
@@ -78,12 +86,32 @@ export function SettingsModal({
   const titleId = useId();
   const autoLoadLabelId = useId();
   const tintCardsLabelId = useId();
+  const desktopNotifLabelId = useId();
+  const notifyHiddenLabelId = useId();
+  const soundLabelId = useId();
 
   const [activeTab, setActiveTab] = useState<SettingsTab>('appearance');
   const [editingLabelId, setEditingLabelId] = useState<string | null>(null);
   const [labelDraft, setLabelDraft] = useState('');
   const [expandedColorId, setExpandedColorId] = useState<string | null>(null);
   const [senderFilter, setSenderFilter] = useState('');
+  const notifSupport = getNotificationSupport();
+  const [notifPerm, setNotifPerm] = useState<NotificationPermission | 'unsupported'>(() =>
+    getNotificationPermission(),
+  );
+
+  const handleEnableDesktopNotif = async () => {
+    const res = await requestNotificationPermission();
+    setNotifPerm(res);
+    if (res === 'granted') {
+      onChangePrefs({ ...prefs, desktopNotifications: true });
+      showDesktopNotification({
+        title: 'Pigeon 通知已开启',
+        body: '收到新邮件时会在这里提醒你',
+        tag: 'pigeon-test',
+      });
+    }
+  };
 
   const filteredSenders = useMemo(() => {
     const q = senderFilter.trim().toLowerCase();
@@ -407,6 +435,176 @@ export function SettingsModal({
                 </div>
               </div>
             )
+          )}
+
+          {activeTab === 'notifications' && (
+            <div className="space-y-5">
+              {/* 系统桌面通知 */}
+              <section>
+                <h3 className="mb-2 px-1 text-[11.5px] font-medium text-[var(--text-muted)]">
+                  系统桌面通知
+                </h3>
+                <div className="divide-y divide-[var(--border)] rounded-xl border border-[var(--border)] bg-[var(--bg-canvas)]">
+                  {notifSupport === 'supported' && notifPerm === 'granted' ? (
+                    <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                      <div className="min-w-0">
+                        <span
+                          id={desktopNotifLabelId}
+                          className="block text-[13px] font-medium text-[var(--text-primary)]"
+                        >
+                          新邮件桌面通知
+                        </span>
+                        <p className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
+                          收到新邮件时弹出系统横幅提醒
+                        </p>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            showDesktopNotification({
+                              title: 'Pigeon 测试通知',
+                              body: '桌面通知工作正常',
+                              tag: 'pigeon-test',
+                            })
+                          }
+                          className="cursor-pointer rounded-md border border-[var(--border)] bg-[var(--bg-subtle)]/60 px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                        >
+                          测试
+                        </button>
+                        <Switch
+                          checked={prefs.desktopNotifications}
+                          labelledBy={desktopNotifLabelId}
+                          onToggle={() =>
+                            onChangePrefs({
+                              ...prefs,
+                              desktopNotifications: !prefs.desktopNotifications,
+                            })
+                          }
+                        />
+                      </div>
+                    </div>
+                  ) : notifSupport === 'supported' && notifPerm === 'default' ? (
+                    <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                      <div className="min-w-0">
+                        <span className="block text-[13px] font-medium text-[var(--text-primary)]">
+                          新邮件桌面通知
+                        </span>
+                        <p className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
+                          授权后可在收到新邮件时弹出系统提醒
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleEnableDesktopNotif()}
+                        className="shrink-0 cursor-pointer rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white transition hover:bg-[var(--accent-hover)]"
+                      >
+                        开启通知
+                      </button>
+                    </div>
+                  ) : notifSupport === 'supported' && notifPerm === 'denied' ? (
+                    <div className="px-4 py-3.5">
+                      <span className="block text-[13px] font-medium text-[var(--text-primary)]">
+                        新邮件桌面通知
+                      </span>
+                      <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+                        已被浏览器禁止。请在地址栏左侧的站点权限设置中重新允许「通知」。
+                      </p>
+                    </div>
+                  ) : notifSupport === 'insecure_context' ? (
+                    <div className="px-4 py-3.5">
+                      <span className="block text-[13px] font-medium text-[var(--text-primary)]">
+                        新邮件桌面通知（需 HTTPS）
+                      </span>
+                      <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+                        当前通过 HTTP 访问，浏览器出于安全限制不允许弹出系统通知；但下方的提示音、标签页未读数和图标红点仍可正常提醒。改为 HTTPS（例如{' '}
+                        <span className="font-mono text-[11px]">tailscale serve</span>）或通过{' '}
+                        <span className="font-mono text-[11px]">localhost</span> 打开即可开启系统通知。
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="px-4 py-3.5">
+                      <span className="block text-[13px] font-medium text-[var(--text-primary)]">
+                        新邮件桌面通知
+                      </span>
+                      <p className="mt-1 text-[11.5px] text-[var(--text-muted)]">
+                        当前浏览器不支持系统通知。
+                      </p>
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                    <div className="min-w-0">
+                      <span
+                        id={notifyHiddenLabelId}
+                        className="block text-[13px] font-medium text-[var(--text-primary)]"
+                      >
+                        仅在后台时提醒
+                      </span>
+                      <p className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
+                        开启后仅在切到其他标签页或应用时触发提醒
+                      </p>
+                    </div>
+                    <Switch
+                      checked={prefs.notifyOnlyWhenHidden}
+                      labelledBy={notifyHiddenLabelId}
+                      onToggle={() =>
+                        onChangePrefs({
+                          ...prefs,
+                          notifyOnlyWhenHidden: !prefs.notifyOnlyWhenHidden,
+                        })
+                      }
+                    />
+                  </div>
+                </div>
+              </section>
+
+              {/* 提示音与标签页角标 */}
+              <section>
+                <h3 className="mb-2 px-1 text-[11.5px] font-medium text-[var(--text-muted)]">
+                  提示音与标签页角标
+                </h3>
+                <div className="divide-y divide-[var(--border)] rounded-xl border border-[var(--border)] bg-[var(--bg-canvas)]">
+                  <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                    <div className="min-w-0">
+                      <span
+                        id={soundLabelId}
+                        className="block text-[13px] font-medium text-[var(--text-primary)]"
+                      >
+                        新邮件提示音
+                      </span>
+                      <p className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
+                        HTTP 与 HTTPS 均可使用
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => playNotificationChime()}
+                        className="cursor-pointer rounded-md border border-[var(--border)] bg-[var(--bg-subtle)]/60 px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                      >
+                        试听
+                      </button>
+                      <Switch
+                        checked={prefs.notificationSound}
+                        labelledBy={soundLabelId}
+                        onToggle={() =>
+                          onChangePrefs({
+                            ...prefs,
+                            notificationSound: !prefs.notificationSound,
+                          })
+                        }
+                      />
+                    </div>
+                  </div>
+                  <div className="px-4 py-3 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+                    浏览器标签页会自动显示未读数（例如{' '}
+                    <span className="font-mono text-[11px]">(3) Pigeon</span>
+                    ），后台收到新邮件时图标右上角会亮起红点。
+                  </div>
+                </div>
+              </section>
+            </div>
           )}
 
           {activeTab === 'privacy' && (

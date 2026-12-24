@@ -19,6 +19,9 @@ export interface UserPreferences {
   accountColors: Record<string, AccountColorKey>;
   accountLabels: Record<string, string>;
   tintCardsByAccount: boolean;
+  desktopNotifications: boolean;
+  notificationSound: boolean;
+  notifyOnlyWhenHidden: boolean;
 }
 
 const VALID_ACCOUNT_COLORS = new Set<AccountColorKey>([
@@ -42,6 +45,9 @@ export function loadPrefs(): UserPreferences {
         accountColors: {},
         accountLabels: {},
         tintCardsByAccount: true,
+        desktopNotifications: true,
+        notificationSound: true,
+        notifyOnlyWhenHidden: false,
       };
     }
     const parsed = JSON.parse(raw) as Partial<UserPreferences>;
@@ -79,6 +85,12 @@ export function loadPrefs(): UserPreferences {
       accountLabels,
       tintCardsByAccount:
         typeof parsed.tintCardsByAccount === 'boolean' ? parsed.tintCardsByAccount : true,
+      desktopNotifications:
+        typeof parsed.desktopNotifications === 'boolean' ? parsed.desktopNotifications : true,
+      notificationSound:
+        typeof parsed.notificationSound === 'boolean' ? parsed.notificationSound : true,
+      notifyOnlyWhenHidden:
+        typeof parsed.notifyOnlyWhenHidden === 'boolean' ? parsed.notifyOnlyWhenHidden : false,
     };
   } catch {
     return {
@@ -87,6 +99,9 @@ export function loadPrefs(): UserPreferences {
       accountColors: {},
       accountLabels: {},
       tintCardsByAccount: true,
+      desktopNotifications: true,
+      notificationSound: true,
+      notifyOnlyWhenHidden: false,
     };
   }
 }
