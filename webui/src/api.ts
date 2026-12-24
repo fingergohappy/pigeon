@@ -14,6 +14,25 @@ export class PigeonApiError extends Error {
   }
 }
 
+export function normalizeBaseUrl(raw: string): string {
+  const cleaned = raw.trim().replace(/^[`'"]+|[`'"]+$/g, '').trim();
+  const withoutHash = cleaned.split('#')[0] ?? cleaned;
+  const withoutQuery = withoutHash.split('?')[0] ?? withoutHash;
+  return withoutQuery
+    .replace(/\/+$/, '')
+    .replace(/\/ui$/, '')
+    .replace(/\/+$/, '');
+}
+
+export function normalizeToken(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^[`'"]+|[`'"]+$/g, '')
+    .trim()
+    .replace(/^Bearer\s+/i, '')
+    .trim();
+}
+
 export function defaultBaseUrl(): string {
   if (typeof window !== 'undefined' && window.location.protocol.startsWith('http')) {
     return window.location.origin;
@@ -58,21 +77,20 @@ export function saveActiveProfileId(id: string): void {
 /**
  * 支持通过 `#token=...&url=...&name=...` URL Fragment 一键自动配置节点并立即清除地址栏敏感参数。
  */
-export function bootstrapProfileFromHash(): void {
-  if (typeof window === 'undefined' || !window.location.hash) return;
+export function bootstrapProfileFromHash(): boolean {
+  if (typeof window === 'undefined' || !window.location.hash) return false;
   try {
     const rawHash = window.location.hash.replace(/^#/, '');
     const params = new URLSearchParams(rawHash);
-    const token = params.get('token')?.trim();
-    if (!token) return;
+    const token = normalizeToken(params.get('token') ?? '');
+    if (!token) return false;
 
-    const url = (params.get('url')?.trim() || defaultBaseUrl()).replace(/\/+$/, '');
+    const url = normalizeBaseUrl(params.get('url') || defaultBaseUrl());
     const providedName = params.get('name')?.trim();
     const profiles = loadProfiles();
 
-    const norm = (s: string) => s.trim().replace(/\/+$/, '');
     let target =
-      profiles.find((p) => norm(p.url) === url) ??
+      profiles.find((p) => normalizeBaseUrl(p.url) === url) ??
       profiles.find((p) => p.id === 'local-default' && !p.token.trim());
 
     if (target) {
@@ -96,14 +114,15 @@ export function bootstrapProfileFromHash(): void {
     saveProfiles(profiles);
     saveActiveProfileId(target.id);
     window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    return true;
   } catch {
-    // 忽略异常 hash
+    return false;
   }
 }
 
 export async function checkHealth(url: string): Promise<{ status: string; pid: number }> {
-  const clean = url.trim().replace(/\/+$/, '');
-  const resp = await fetch(`${clean}/healthz`);
+  const clean = normalizeBaseUrl(url);
+  const resp = await fetch(`${clean}/healthz`, { cache: 'no-store' });
   if (!resp.ok) {
     throw new Error(`HTTP ${resp.status}`);
   }
@@ -115,12 +134,13 @@ export async function rpcCall<T>(
   method: string,
   params?: Record<string, unknown>,
 ): Promise<T> {
-  const baseUrl = profile.url.trim().replace(/\/+$/, '');
+  const baseUrl = normalizeBaseUrl(profile.url);
+  const token = normalizeToken(profile.token);
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
-  if (profile.token.trim()) {
-    headers.Authorization = `Bearer ${profile.token.trim()}`;
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
   }
 
   const body = params
@@ -176,8 +196,8 @@ export function subscribeEvents(
   profile: ServerProfile,
   opts: SseOptions,
 ): SseSubscription {
-  const baseUrl = profile.url.trim().replace(/\/+$/, '');
-  const token = profile.token.trim();
+  const baseUrl = normalizeBaseUrl(profile.url);
+  const token = normalizeToken(profile.token);
   const qs = token ? `?token=${encodeURIComponent(token)}` : '';
   const streamUrl = `${baseUrl}/events${qs}`;
 

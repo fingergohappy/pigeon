@@ -282,4 +282,4 @@ Thanks to [LINUX DO](https://linux.do/) for the open-source sharing spirit and c
 
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE).
+Licensed under the [MIT License](LICENSE).

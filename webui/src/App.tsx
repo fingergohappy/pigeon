@@ -753,6 +753,21 @@ export default function App() {
     void loadBootstrap();
   }, [loadBootstrap]);
 
+  // 支持在已打开的标签页地址栏直接粘贴 `#token=...` 链接时立即生效。
+  useEffect(() => {
+    const onHashChange = () => {
+      if (!bootstrapProfileFromHash()) return;
+      const nextProfiles = loadProfiles();
+      const nextActiveId = loadActiveProfileId(nextProfiles);
+      setProfiles(nextProfiles);
+      setActiveProfileId(nextActiveId);
+      setAuthError(null);
+      setShowConnModal(false);
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
   useEffect(() => {
     if (activeAccount && activeAccount !== ALL_ACCOUNTS) {
       if (!foldersRef.current[activeAccount]) void loadFolders(activeAccount);

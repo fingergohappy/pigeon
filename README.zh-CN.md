@@ -285,4 +285,4 @@ cd webui && npx tsc --noEmit && npm run build
 
 ## 开源协议
 
-本项目基于 [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE) 双协议开源。
+本项目基于 [MIT 协议](LICENSE) 开源。

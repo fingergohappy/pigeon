@@ -1,7 +1,7 @@
 import { useId, useState } from 'react';
 import { Check, CheckCircle2, Eye, EyeOff, Link2, Plus, Server, Trash2, X } from 'lucide-react';
-import { checkHealth } from '../api';
-import type { ServerProfile } from '../types';
+import { checkHealth, normalizeBaseUrl, normalizeToken, PigeonApiError, rpcCall } from '../api';
+import type { DaemonStatus, ServerProfile } from '../types';
 import { ModalDialog } from './ModalDialog';
 
 interface Props {
@@ -98,15 +98,28 @@ export function ConnectionModal({ profiles, activeId, onSelect, onSave, onClose 
     if (!current) return;
     setTesting(true);
     setTestMsg(null);
+    const cleanUrl = normalizeBaseUrl(current.url);
+    const cleanToken = normalizeToken(current.token);
     try {
-      const h = await checkHealth(current.url);
+      const h = await checkHealth(cleanUrl);
+      await rpcCall<DaemonStatus>(
+        { ...current, url: cleanUrl, token: cleanToken },
+        'status',
+      );
       setTestMsg({
         ok: true,
-        text: '连接成功，服务运行正常',
+        text: '连接与密钥校验成功，服务运行正常',
         detail: `PID ${h.pid}`,
       });
     } catch (err) {
-      setTestMsg({ ok: false, text: `无法连接：${(err as Error).message}` });
+      if (err instanceof PigeonApiError && err.code === 'UNAUTHORIZED') {
+        setTestMsg({
+          ok: false,
+          text: '服务在线，但访问密钥校验失败（401），请检查是否复制完整或多了引号/空格',
+        });
+      } else {
+        setTestMsg({ ok: false, text: `无法连接：${(err as Error).message}` });
+      }
     } finally {
       setTesting(false);
     }
@@ -114,8 +127,9 @@ export function ConnectionModal({ profiles, activeId, onSelect, onSave, onClose 
 
   const handleCopyMagicLink = async () => {
     if (!current.url.trim() || !current.token.trim()) return;
-    const cleanUrl = current.url.trim().replace(/\/+$/, '');
-    const link = `${cleanUrl}/ui/#token=${encodeURIComponent(current.token.trim())}&name=${encodeURIComponent(current.name.trim() || 'Pigeon')}`;
+    const cleanUrl = normalizeBaseUrl(current.url);
+    const cleanToken = normalizeToken(current.token);
+    const link = `${cleanUrl}/ui/#token=${encodeURIComponent(cleanToken)}&name=${encodeURIComponent(current.name.trim() || 'Pigeon')}`;
     try {
       await navigator.clipboard.writeText(link);
       setCopiedLink(true);
@@ -128,8 +142,8 @@ export function ConnectionModal({ profiles, activeId, onSelect, onSave, onClose 
   const handleApply = () => {
     const clean = list.map((p) => ({
       ...p,
-      url: p.url.trim().replace(/\/+$/, ''),
-      token: p.token.trim(),
+      url: normalizeBaseUrl(p.url),
+      token: normalizeToken(p.token),
     }));
     onSave(clean, current.id);
     onSelect(current.id);
